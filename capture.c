@@ -23,6 +23,14 @@ int main(void) {
     struct sockaddr_can addr;
     struct ifreq ifr;
     struct can_frame frame;
+    uint32_t sequence = 0;
+
+    FILE *log_file = fopen("can_log.bin", "wb");
+
+    if (log_file == NULL) {
+        perror("fopen");
+        return 1;
+    }
 
     // created can socket
     sock = socket(PF_CAN, SOCK_RAW, CAN_RAW);
@@ -69,6 +77,24 @@ int main(void) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
 
+        // designing log record
+        struct log_record record;
+        record.timestamp_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+        record.can_id = frame.can_id;
+        record.sequence = sequence++;
+        record.dlc = frame.can_dlc;
+        memcpy(record.data, frame.data, 8);
+
+        // writing records contents to file
+        size_t written = fwrite(&record, sizeof(record), 1, log_file);
+
+        if (written != 1) {
+            perror("fwrite");
+            break;
+        }
+
+        fflush(log_file);
+
         printf("[%ld.%09ld] ID: 0x%X DLC: %d DATA:", ts.tv_sec, ts.tv_nsec, frame.can_id & CAN_EFF_MASK, frame.can_dlc);
 
         for (int i = 0; i < frame.can_dlc; i++) {
@@ -78,6 +104,7 @@ int main(void) {
         printf("\n");
     }
 
+    fclose(log_file);
     close(sock);
 
     return 0;
