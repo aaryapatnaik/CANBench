@@ -2,14 +2,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
 #include <sys/socket.h>
 #include <sys/ioctl.h>
-
 #include <net/if.h>
-
+#include <time.h>
 #include <linux/can.h>
 #include <linux/can/raw.h>
+#include <stdint.h>
+
+struct log_record {
+    uint64_t timestamp_ns;
+    uint32_t can_id;
+    uint32_t sequence;
+    uint8_t dlc;
+    uint8_t data[8];
+};
 
 int main(void) {
     int sock;
@@ -59,7 +66,16 @@ int main(void) {
             break;
         }
 
-        printf("Received CAN frame!\n");
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+
+        printf("[%ld.%09ld] ID: 0x%X DLC: %d DATA:", ts.tv_sec, ts.tv_nsec, frame.can_id & CAN_EFF_MASK, frame.can_dlc);
+
+        for (int i = 0; i < frame.can_dlc; i++) {
+            printf(" %02X", frame.data[i]);
+        }
+
+        printf("\n");
     }
 
     close(sock);
