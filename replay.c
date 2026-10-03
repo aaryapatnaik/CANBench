@@ -57,34 +57,32 @@ int main() {
 
     struct log_record record;
 
-    if (fread(&record, sizeof(record), 1, log_file) != 1) {
-        printf("Could not read a record.\n");
-        fclose(log_file);
-        return 1;
+    while (fread(&record, sizeof(record), 1, log_file) == 1) {
+        printf("Read sequence %u\n", record.sequence);
+
+        struct can_frame frame;
+
+        frame.can_id = record.can_id;
+        frame.can_dlc = record.dlc;
+
+        for (int i = 0; i < record.dlc; i++) {
+            frame.data[i] = record.data[i];
+        }
+
+        if (write(can_socket, &frame, sizeof(frame)) != sizeof(frame)) {
+            perror("write");
+            fclose(log_file);
+            close(can_socket);
+            return 1;
+        }
     }
 
-    printf("First record: seq=%u, ID=0x%X, DLC=%u\n", record.sequence, record.can_id & CAN_EFF_MASK, record.dlc);
-    
-    struct can_frame frame;
-
-    frame.can_id = record.can_id;
-    frame.can_dlc = record.dlc;
-
-    for (int i = 0; i < record.dlc; i++) {
-        frame.data[i] = record.data[i];
-    }
-
-    if (write(can_socket, &frame, sizeof(frame)) != sizeof(frame)) {
-        perror("write");
-        fclose(log_file);
-        close(can_socket);
-        return 1;
-    }
+    // printf("First record: seq=%u, ID=0x%X, DLC=%u\n", record.sequence, record.can_id & CAN_EFF_MASK, record.dlc);
 
     printf("First CAN frame replayed successfully.\n");
 
     fclose(log_file);
     close(can_socket);
-    
+
     return 0;
 }
