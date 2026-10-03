@@ -1,3 +1,5 @@
+#include <string.h>
+#include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/can/raw.h>
@@ -15,7 +17,26 @@ struct log_record {
     uint8_t data[8];
 };
 
-int main() {
+int main(int argc, char *argv[]) {
+    printf("argc = %d\n", argc);
+
+    for (int i = 0; i < argc; i++) {
+        printf("argv[%d] = %s\n", i, argv[i]);
+    }
+
+    double speed = 1.0;
+
+    if (argc == 3 && strcmp(argv[1], "--speed") == 0) {
+        speed = atof(argv[2]);
+    }
+
+    if (speed <= 0) {
+        printf("Speed must be greater than 0.\n");
+        return 1;
+    }
+
+    printf("Replay speed: %.2fx\n", speed);
+
     FILE *log_file = fopen("can_log.bin", "rb");
 
     if (log_file == NULL) {
@@ -73,7 +94,7 @@ int main() {
         }
 
         if (previous_timestamp != 0) {
-            uint64_t delay_ns = record.timestamp_ns - previous_timestamp;
+            uint64_t delay_ns = (record.timestamp_ns - previous_timestamp) / speed;
 
             struct timespec delay;
 
