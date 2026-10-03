@@ -18,12 +18,6 @@ struct log_record {
 };
 
 int main(int argc, char *argv[]) {
-    printf("argc = %d\n", argc);
-
-    for (int i = 0; i < argc; i++) {
-        printf("argv[%d] = %s\n", i, argv[i]);
-    }
-
     double speed = 1.0;
 
     if (argc == 3 && strcmp(argv[1], "--speed") == 0) {
@@ -116,9 +110,7 @@ int main(int argc, char *argv[]) {
         previous_timestamp = record.timestamp_ns;
     }
 
-    // printf("First record: seq=%u, ID=0x%X, DLC=%u\n", record.sequence, record.can_id & CAN_EFF_MASK, record.dlc);
-
-    printf("First CAN frame replayed successfully.\n");
+    printf("Replay complete.\n");
 
     fclose(log_file);
     close(can_socket);

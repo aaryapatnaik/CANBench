@@ -2,3 +2,6 @@
 capture
 can_log.bin
 read_log
+replayed_log.bin
+original_log.bin
+replay

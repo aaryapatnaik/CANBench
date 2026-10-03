@@ -22,6 +22,8 @@ int main(void) {
     struct log_record record;
     memset(&record, 0, sizeof(record));
 
+    uint64_t previous_timestamp = 0;
+
     while (fread(&record, sizeof(record), 1, log_file) == 1) {
         printf("Sequence: %u Timestamp: %lu ns ID: 0x%X DLC: %u\n", record.sequence, record.timestamp_ns, record.can_id & CAN_EFF_MASK, record.dlc);
         
@@ -29,6 +31,14 @@ int main(void) {
         for (int i = 0; i < record.dlc; i++) {
             printf(" %02X", record.data[i]);
         }
+        printf("\n");
+
+        if (previous_timestamp != 0) {
+            uint64_t delta_ns = record.timestamp_ns - previous_timestamp;
+            printf("Delta: %lu ns\n", delta_ns);
+        }
+
+        previous_timestamp = record.timestamp_ns;
 
         printf("\n");
     }
