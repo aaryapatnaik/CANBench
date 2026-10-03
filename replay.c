@@ -1,3 +1,4 @@
+#include <time.h>
 #include <unistd.h>
 #include <linux/can/raw.h>
 #include <net/if.h>
@@ -57,6 +58,8 @@ int main() {
 
     struct log_record record;
 
+    uint64_t previous_timestamp = 0;
+
     while (fread(&record, sizeof(record), 1, log_file) == 1) {
         printf("Read sequence %u\n", record.sequence);
 
@@ -69,12 +72,27 @@ int main() {
             frame.data[i] = record.data[i];
         }
 
+        if (previous_timestamp != 0) {
+            uint64_t delay_ns = record.timestamp_ns - previous_timestamp;
+
+            struct timespec delay;
+
+            delay.tv_sec = delay_ns / 1000000000ULL;
+            delay.tv_nsec = delay_ns % 1000000000ULL;
+
+            printf("Delay: %lu ns\n", delay_ns);
+
+            nanosleep(&delay, NULL);
+        }
+
         if (write(can_socket, &frame, sizeof(frame)) != sizeof(frame)) {
             perror("write");
             fclose(log_file);
             close(can_socket);
             return 1;
         }
+
+        previous_timestamp = record.timestamp_ns;
     }
 
     // printf("First record: seq=%u, ID=0x%X, DLC=%u\n", record.sequence, record.can_id & CAN_EFF_MASK, record.dlc);
