@@ -5,3 +5,5 @@ read_log
 replayed_log.bin
 original_log.bin
 replay
+capture_mutex
+threaded_log.bin
