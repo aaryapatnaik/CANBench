@@ -39,7 +39,11 @@ typedef struct {
     FILE *output;
     Queue queue;
     uint64_t received, queued, dropped_full, written;
+    uint64_t kernel_drops;
+    uint32_t previous_overflow;
+    int have_overflow;
     int write_error;
+    int receive_error;
 } Context;
 
 static volatile sig_atomic_t stop_requested = 0;
@@ -55,25 +59,62 @@ static void *producer(void *arg) {
     Context *ctx = arg;
     struct pollfd pfd = {.fd = ctx->socket_fd, .events = POLLIN};
     uint32_t sequence = 0;
+
     while (!stop_requested) {
         int ready = poll(&pfd, 1, 200);
         if (ready < 0) {
             if (errno == EINTR) continue;
             perror("poll");
+            ctx->receive_error = 1;
             break;
         }
         if (ready == 0) continue;
         if (!(pfd.revents & POLLIN)) {
-            fprintf(stderr, "CAN socket poll error\n");
+            fprintf(stderr, "CAN socket poll error (revents=0x%x)\n", pfd.revents);
+            ctx->receive_error = 1;
             break;
         }
+
         struct can_frame frame;
-        ssize_t n = read(ctx->socket_fd, &frame, sizeof(frame));
+        char control[CMSG_SPACE(sizeof(uint32_t))];
+        struct iovec iov = {.iov_base = &frame, .iov_len = sizeof(frame)};
+        struct msghdr msg = {
+            .msg_iov = &iov,
+            .msg_iovlen = 1,
+            .msg_control = control,
+            .msg_controllen = sizeof(control)
+        };
+        ssize_t n = recvmsg(ctx->socket_fd, &msg, 0);
         if (n < 0 && errno == EINTR) continue;
-        if (n != (ssize_t)sizeof(frame)) {
-            perror("CAN read");
+        if (n < 0) {
+            perror("recvmsg");
+            ctx->receive_error = 1;
             break;
         }
+        if (n != (ssize_t)sizeof(frame) || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+            fprintf(stderr, "Invalid or truncated CAN message\n");
+            ctx->receive_error = 1;
+            break;
+        }
+
+        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+             cmsg != NULL;
+             cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_RXQ_OVFL &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(uint32_t))) {
+                uint32_t current;
+                memcpy(&current, CMSG_DATA(cmsg), sizeof(current));
+                /* Counter is cumulative for this socket. Unsigned subtraction
+                   correctly handles a single 32-bit wrap between observations. */
+                if (ctx->have_overflow)
+                    ctx->kernel_drops += (uint32_t)(current - ctx->previous_overflow);
+                else
+                    ctx->kernel_drops += current; /* New socket: initial count 0. */
+                ctx->previous_overflow = current;
+                ctx->have_overflow = 1;
+            }
+        }
+
         LogRecord record = {0};
         record.timestamp_ns = monotonic_ns();
         record.can_id = frame.can_id;
@@ -94,6 +135,7 @@ static void *producer(void *arg) {
         }
         pthread_mutex_unlock(&ctx->queue.mutex);
     }
+
     pthread_mutex_lock(&ctx->queue.mutex);
     ctx->queue.finished = 1;
     pthread_cond_signal(&ctx->queue.not_empty);
@@ -142,6 +184,20 @@ int main(int argc, char **argv) {
     if (!ctx) { perror("calloc"); return 1; }
     ctx->socket_fd = socket(PF_CAN, SOCK_RAW, CAN_RAW);
     if (ctx->socket_fd < 0) { perror("socket"); free(ctx); return 1; }
+
+    int rcvbuf = 4 * 1024 * 1024;
+
+    if (setsockopt(ctx->socket_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) < 0) { perror("SO_RCVBUF");}
+
+    /* Ask Linux to attach cumulative socket-receive-overflow counters
+       to received messages as SO_RXQ_OVFL ancillary data. */
+    int enable = 1;
+    if (setsockopt(ctx->socket_fd, SOL_SOCKET, SO_RXQ_OVFL,
+                   &enable, sizeof(enable)) < 0) {
+        perror("setsockopt(SO_RXQ_OVFL)");
+        close(ctx->socket_fd); free(ctx); return 1;
+    }
+
     struct ifreq ifr = {0};
     if (strlen(argv[1]) >= sizeof(ifr.ifr_name)) {
         fprintf(stderr, "Interface name too long\n");
@@ -162,6 +218,8 @@ int main(int argc, char **argv) {
     pthread_t prod, cons;
     if (pthread_create(&cons, NULL, consumer, ctx) != 0) {
         fprintf(stderr, "Failed to create consumer\n");
+        pthread_cond_destroy(&ctx->queue.not_empty);
+        pthread_mutex_destroy(&ctx->queue.mutex);
         fclose(ctx->output); close(ctx->socket_fd); free(ctx); return 1;
     }
     if (pthread_create(&prod, NULL, producer, ctx) != 0) {
@@ -171,19 +229,26 @@ int main(int argc, char **argv) {
         pthread_cond_signal(&ctx->queue.not_empty);
         pthread_mutex_unlock(&ctx->queue.mutex);
         pthread_join(cons, NULL);
+        pthread_cond_destroy(&ctx->queue.not_empty);
+        pthread_mutex_destroy(&ctx->queue.mutex);
         fclose(ctx->output); close(ctx->socket_fd); free(ctx); return 1;
     }
     printf("Capturing on %s; press Ctrl+C to stop\n", argv[1]);
+    fflush(stdout);
     pthread_join(prod, NULL);
     pthread_join(cons, NULL);
     int flush_error = fclose(ctx->output);
-    printf("Received: %llu | Queued: %llu | Queue-full drops: %llu | Written: %llu\n",
+    printf("Received: %llu | Queued: %llu | Kernel socket drops (observed): %llu | Queue-full drops: %llu | Written: %llu\n",
            (unsigned long long)ctx->received, (unsigned long long)ctx->queued,
+           (unsigned long long)ctx->kernel_drops,
            (unsigned long long)ctx->dropped_full, (unsigned long long)ctx->written);
+    if (ctx->received != ctx->queued + ctx->dropped_full ||
+        ctx->queued != ctx->written)
+        fprintf(stderr, "WARNING: incomplete queue-to-file delivery\n");
     pthread_cond_destroy(&ctx->queue.not_empty);
     pthread_mutex_destroy(&ctx->queue.mutex);
     close(ctx->socket_fd);
-    int failed = ctx->write_error || flush_error != 0;
+    int failed = ctx->write_error || ctx->receive_error || flush_error != 0;
     free(ctx);
     return failed ? 1 : 0;
 }
