@@ -1,0 +1,261 @@
+#define _DEFAULT_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <linux/can.h>
+#include <linux/can/raw.h>
+#include <net/if.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CAPACITY 4096u /* Power of two for inexpensive indexing. */
+
+/* Same on-disk layout as capture_mutex.c. Do not reorder fields. */
+typedef struct {
+    uint64_t timestamp_ns;
+    uint32_t can_id;
+    uint32_t sequence;
+    uint8_t dlc;
+    uint8_t data[8];
+} LogRecord;
+
+/* SPSC only: producer owns tail; consumer owns head.
+   Monotonically increasing counters permit all CAPACITY slots to be used. */
+typedef struct {
+    LogRecord items[CAPACITY];
+    _Alignas(64) _Atomic size_t head;
+    _Alignas(64) _Atomic size_t tail;
+    _Alignas(64) _Atomic bool finished;
+} RingBuffer;
+
+typedef struct {
+    int socket_fd;
+    FILE *output;
+    RingBuffer ring;
+    _Atomic bool abort_requested;
+    uint64_t received, queued, dropped_full, written;
+    uint64_t kernel_drops;
+    uint32_t previous_overflow;
+    bool have_overflow;
+    int write_error, receive_error;
+} Context;
+
+static volatile sig_atomic_t stop_requested = 0;
+static void handle_signal(int sig) { (void)sig; stop_requested = 1; }
+
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* Producer: publish a fully copied record BEFORE publishing tail.
+   Acquire on head ensures no slot is overwritten until consumer releases it. */
+static bool ring_push(RingBuffer *q, const LogRecord *record) {
+    size_t tail = atomic_load_explicit(&q->tail, memory_order_relaxed);
+    size_t head = atomic_load_explicit(&q->head, memory_order_acquire);
+    if (tail - head == CAPACITY) return false;
+    q->items[tail % CAPACITY] = *record;
+    atomic_store_explicit(&q->tail, tail + 1, memory_order_release);
+    return true;
+}
+
+/* Consumer: acquire tail BEFORE reading record; release head AFTER copying.
+   Only consumer changes head, and only producer changes tail. */
+static bool ring_pop(RingBuffer *q, LogRecord *record) {
+    size_t head = atomic_load_explicit(&q->head, memory_order_relaxed);
+    size_t tail = atomic_load_explicit(&q->tail, memory_order_acquire);
+    if (head == tail) return false;
+    *record = q->items[head % CAPACITY];
+    atomic_store_explicit(&q->head, head + 1, memory_order_release);
+    return true;
+}
+
+static void *producer(void *arg) {
+    Context *ctx = arg;
+    struct pollfd pfd = {.fd = ctx->socket_fd, .events = POLLIN};
+    uint32_t sequence = 0;
+
+    while (!stop_requested && !atomic_load_explicit(&ctx->abort_requested, memory_order_relaxed)) {
+        int ready = poll(&pfd, 1, 200);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            perror("poll");
+            ctx->receive_error = 1;
+            break;
+        }
+        if (ready == 0) continue;
+        if (!(pfd.revents & POLLIN)) {
+            fprintf(stderr, "CAN socket poll error (revents=0x%x)\n", pfd.revents);
+            ctx->receive_error = 1;
+            break;
+        }
+
+        struct can_frame frame;
+        char control[CMSG_SPACE(sizeof(uint32_t))];
+        struct iovec iov = {.iov_base = &frame, .iov_len = sizeof(frame)};
+        struct msghdr msg = {
+            .msg_iov = &iov, .msg_iovlen = 1,
+            .msg_control = control, .msg_controllen = sizeof(control)
+        };
+        ssize_t n = recvmsg(ctx->socket_fd, &msg, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            perror("recvmsg");
+            ctx->receive_error = 1;
+            break;
+        }
+        if (n != (ssize_t)sizeof(frame) || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+            fprintf(stderr, "Invalid or truncated CAN message\n");
+            ctx->receive_error = 1;
+            break;
+        }
+
+        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+             cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_RXQ_OVFL &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(uint32_t))) {
+                uint32_t current;
+                memcpy(&current, CMSG_DATA(cmsg), sizeof(current));
+                if (ctx->have_overflow)
+                    ctx->kernel_drops += (uint32_t)(current - ctx->previous_overflow);
+                else
+                    ctx->kernel_drops += current;
+                ctx->previous_overflow = current;
+                ctx->have_overflow = true;
+            }
+        }
+
+        LogRecord record = {0};
+        record.timestamp_ns = monotonic_ns();
+        record.can_id = frame.can_id;
+        record.sequence = sequence++;
+        record.dlc = frame.can_dlc;
+        memcpy(record.data, frame.data, sizeof(record.data));
+        ctx->received++;
+        if (ring_push(&ctx->ring, &record)) ctx->queued++;
+        else ctx->dropped_full++;
+    }
+
+    atomic_store_explicit(&ctx->ring.finished, true, memory_order_release);
+    return NULL;
+}
+
+static void *consumer(void *arg) {
+    Context *ctx = arg;
+    /* No mutex/condvar: short sleep only when ring is empty to avoid
+       consuming an entire CPU core while idle. This is a design choice
+       that must be disclosed in mutex-vs-lock-free benchmarks. */
+    const struct timespec empty_pause = {.tv_sec = 0, .tv_nsec = 100000}; /* 100 us */
+    for (;;) {
+        LogRecord record;
+        if (ring_pop(&ctx->ring, &record)) {
+            if (fwrite(&record, sizeof(record), 1, ctx->output) != 1) {
+                perror("fwrite");
+                ctx->write_error = 1;
+                atomic_store_explicit(&ctx->abort_requested, true, memory_order_relaxed);
+                break;
+            }
+            ctx->written++;
+            continue;
+        }
+        if (atomic_load_explicit(&ctx->ring.finished, memory_order_acquire)) {
+            /* Producer has stopped; drain-check before quitting. */
+            if (!ring_pop(&ctx->ring, &record)) break;
+            if (fwrite(&record, sizeof(record), 1, ctx->output) != 1) {
+                perror("fwrite");
+                ctx->write_error = 1;
+                atomic_store_explicit(&ctx->abort_requested, true, memory_order_relaxed);
+                break;
+            }
+            ctx->written++;
+            continue;
+        }
+        nanosleep(&empty_pause, NULL);
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) {
+        fprintf(stderr, "Usage: %s <interface> <output.bin>\n", argv[0]);
+        return 1;
+    }
+    struct sigaction sa = {.sa_handler = handle_signal};
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    Context *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) { perror("calloc"); return 1; }
+    atomic_init(&ctx->ring.head, 0);
+    atomic_init(&ctx->ring.tail, 0);
+    atomic_init(&ctx->ring.finished, false);
+    atomic_init(&ctx->abort_requested, false);
+    ctx->socket_fd = socket(PF_CAN, SOCK_RAW, CAN_RAW);
+    if (ctx->socket_fd < 0) { perror("socket"); free(ctx); return 1; }
+
+    /* Match the current capture_mutex.c: SO_RXQ_OVFL enabled, default
+       socket receive-buffer size. Configure both programs identically. */
+    int enable = 1;
+    if (setsockopt(ctx->socket_fd, SOL_SOCKET, SO_RXQ_OVFL,
+                   &enable, sizeof(enable)) < 0) {
+        perror("setsockopt(SO_RXQ_OVFL)");
+        close(ctx->socket_fd); free(ctx); return 1;
+    }
+
+    struct ifreq ifr = {0};
+    if (strlen(argv[1]) >= sizeof(ifr.ifr_name)) {
+        fprintf(stderr, "Interface name too long\n");
+        close(ctx->socket_fd); free(ctx); return 1;
+    }
+    strcpy(ifr.ifr_name, argv[1]);
+    if (ioctl(ctx->socket_fd, SIOCGIFINDEX, &ifr) < 0) {
+        perror("SIOCGIFINDEX"); close(ctx->socket_fd); free(ctx); return 1;
+    }
+    struct sockaddr_can addr = {.can_family = AF_CAN, .can_ifindex = ifr.ifr_ifindex};
+    if (bind(ctx->socket_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("bind"); close(ctx->socket_fd); free(ctx); return 1;
+    }
+    ctx->output = fopen(argv[2], "wb");
+    if (!ctx->output) { perror("fopen"); close(ctx->socket_fd); free(ctx); return 1; }
+
+    pthread_t prod, cons;
+    int err = pthread_create(&cons, NULL, consumer, ctx);
+    if (err != 0) {
+        fprintf(stderr, "Failed to create consumer: %s\n", strerror(err));
+        fclose(ctx->output); close(ctx->socket_fd); free(ctx); return 1;
+    }
+    err = pthread_create(&prod, NULL, producer, ctx);
+    if (err != 0) {
+        fprintf(stderr, "Failed to create producer: %s\n", strerror(err));
+        atomic_store_explicit(&ctx->ring.finished, true, memory_order_release);
+        pthread_join(cons, NULL);
+        fclose(ctx->output); close(ctx->socket_fd); free(ctx); return 1;
+    }
+    printf("Capturing on %s (lock-free SPSC); press Ctrl+C to stop\n", argv[1]);
+    fflush(stdout);
+    pthread_join(prod, NULL);
+    pthread_join(cons, NULL);
+    int flush_error = fclose(ctx->output);
+    printf("Received: %llu | Queued: %llu | Kernel socket drops (observed): %llu | Queue-full drops: %llu | Written: %llu\n",
+           (unsigned long long)ctx->received, (unsigned long long)ctx->queued,
+           (unsigned long long)ctx->kernel_drops,
+           (unsigned long long)ctx->dropped_full, (unsigned long long)ctx->written);
+    if (ctx->received != ctx->queued + ctx->dropped_full || ctx->queued != ctx->written)
+        fprintf(stderr, "WARNING: incomplete queue-to-file delivery\n");
+    close(ctx->socket_fd);
+    int failed = ctx->write_error || ctx->receive_error || flush_error != 0;
+    free(ctx);
+    return failed ? 1 : 0;
+}
