@@ -230,6 +230,8 @@ int main(int argc, char **argv) {
     ctx->output = fopen(argv[2], "wb");
     if (!ctx->output) { perror("fopen"); close(ctx->socket_fd); free(ctx); return 1; }
 
+    /* Wall-clock measurement includes shutdown drain and fclose. */
+    uint64_t benchmark_start_ns = monotonic_ns();
     pthread_t prod, cons;
     int err = pthread_create(&cons, NULL, consumer, ctx);
     if (err != 0) {
@@ -248,10 +250,16 @@ int main(int argc, char **argv) {
     pthread_join(prod, NULL);
     pthread_join(cons, NULL);
     int flush_error = fclose(ctx->output);
+    uint64_t benchmark_end_ns = monotonic_ns();
+    double elapsed_s = (double)(benchmark_end_ns - benchmark_start_ns) / 1e9;
+    double frames_per_s = elapsed_s > 0.0 ? (double)ctx->written / elapsed_s : 0.0;
+    double mib_per_s = frames_per_s * sizeof(LogRecord) / (1024.0 * 1024.0);
     printf("Received: %llu | Queued: %llu | Kernel socket drops (observed): %llu | Queue-full drops: %llu | Written: %llu\n",
            (unsigned long long)ctx->received, (unsigned long long)ctx->queued,
            (unsigned long long)ctx->kernel_drops,
            (unsigned long long)ctx->dropped_full, (unsigned long long)ctx->written);
+    printf("Elapsed (including drain): %.3f s | Written throughput: %.0f frames/s | Log rate: %.2f MiB/s\n",
+           elapsed_s, frames_per_s, mib_per_s);
     if (ctx->received != ctx->queued + ctx->dropped_full || ctx->queued != ctx->written)
         fprintf(stderr, "WARNING: incomplete queue-to-file delivery\n");
     close(ctx->socket_fd);

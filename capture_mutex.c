@@ -185,10 +185,6 @@ int main(int argc, char **argv) {
     ctx->socket_fd = socket(PF_CAN, SOCK_RAW, CAN_RAW);
     if (ctx->socket_fd < 0) { perror("socket"); free(ctx); return 1; }
 
-    int rcvbuf = 4 * 1024 * 1024;
-
-    if (setsockopt(ctx->socket_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) < 0) { perror("SO_RCVBUF");}
-
     /* Ask Linux to attach cumulative socket-receive-overflow counters
        to received messages as SO_RXQ_OVFL ancillary data. */
     int enable = 1;
@@ -215,6 +211,8 @@ int main(int argc, char **argv) {
     if (!ctx->output) { perror("fopen"); close(ctx->socket_fd); free(ctx); return 1; }
     pthread_mutex_init(&ctx->queue.mutex, NULL);
     pthread_cond_init(&ctx->queue.not_empty, NULL);
+    /* Wall-clock measurement includes shutdown drain and fclose. */
+    uint64_t benchmark_start_ns = monotonic_ns();
     pthread_t prod, cons;
     if (pthread_create(&cons, NULL, consumer, ctx) != 0) {
         fprintf(stderr, "Failed to create consumer\n");
@@ -238,10 +236,16 @@ int main(int argc, char **argv) {
     pthread_join(prod, NULL);
     pthread_join(cons, NULL);
     int flush_error = fclose(ctx->output);
+    uint64_t benchmark_end_ns = monotonic_ns();
+    double elapsed_s = (double)(benchmark_end_ns - benchmark_start_ns) / 1e9;
+    double frames_per_s = elapsed_s > 0.0 ? (double)ctx->written / elapsed_s : 0.0;
+    double mib_per_s = frames_per_s * sizeof(LogRecord) / (1024.0 * 1024.0);
     printf("Received: %llu | Queued: %llu | Kernel socket drops (observed): %llu | Queue-full drops: %llu | Written: %llu\n",
            (unsigned long long)ctx->received, (unsigned long long)ctx->queued,
            (unsigned long long)ctx->kernel_drops,
            (unsigned long long)ctx->dropped_full, (unsigned long long)ctx->written);
+    printf("Elapsed (including drain): %.3f s | Written throughput: %.0f frames/s | Log rate: %.2f MiB/s\n",
+           elapsed_s, frames_per_s, mib_per_s);
     if (ctx->received != ctx->queued + ctx->dropped_full ||
         ctx->queued != ctx->written)
         fprintf(stderr, "WARNING: incomplete queue-to-file delivery\n");
