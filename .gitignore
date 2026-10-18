@@ -11,4 +11,3 @@ capture_ringbuff
 ringbuff_log.bin
 mutex_bench.bin
 ringbuff_bench.bin
-results/
