@@ -1,13 +1,8 @@
 .DS_STORE
 capture
-can_log.bin
 read_log
-replayed_log.bin
-original_log.bin
 replay
 capture_mutex
-threaded_log.bin
 capture_ringbuff
-ringbuff_log.bin
-mutex_bench.bin
-ringbuff_bench.bin
+traffic_gen
+*.bin
