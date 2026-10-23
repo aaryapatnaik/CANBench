@@ -21,7 +21,8 @@
 typedef enum {
     PATTERN_FIXED,
     PATTERN_COUNTER,
-    PATTERN_ALTERNATE
+    PATTERN_ALTERNATE,
+    PATTERN_RANDOM
 } PayloadPattern;
 
 typedef struct {
@@ -30,12 +31,13 @@ typedef struct {
     uint8_t dlc;
     PayloadPattern pattern;
 
+    uint32_t rng_state;
     uint64_t interval_ns;
     uint64_t next_send_ns;
     uint32_t sent;
 } NodeConfig;
 
-// Get current monotonic time in nanoseconds
+// Get monotonic time in nanoseconds
 uint64_t get_time_ns(void)
 {
     struct timespec ts;
@@ -44,7 +46,39 @@ uint64_t get_time_ns(void)
     return (uint64_t)ts.tv_sec * NS_PER_SEC + ts.tv_nsec;
 }
 
-// Convert a string into a node configuration
+// Deterministic 32-bit PRNG
+uint32_t prng_next(uint32_t *state)
+{
+    uint32_t x = *state;
+
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+
+    *state = x;
+    return x;
+}
+
+// Derive a different initial state for each CAN ID
+uint32_t make_node_seed(uint32_t seed, uint32_t id)
+{
+    uint32_t x = seed ^ (id * 0x9E3779B9u);
+
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+
+    // xorshift32 cannot use zero as its state
+    if (x == 0) {
+        x = 1;
+    }
+
+    return x;
+}
+
+// Parse ID:RATE:DLC:PATTERN
 int parse_node(const char *arg, NodeConfig *node)
 {
     unsigned int id, rate, dlc;
@@ -65,8 +99,8 @@ int parse_node(const char *arg, NodeConfig *node)
     node->rate = rate;
     node->dlc = (uint8_t)dlc;
     node->interval_ns = NS_PER_SEC / rate;
-    node->sent = 0;
     node->next_send_ns = 0;
+    node->sent = 0;
 
     if (strcmp(pattern, "fixed") == 0) {
         node->pattern = PATTERN_FIXED;
@@ -74,6 +108,8 @@ int parse_node(const char *arg, NodeConfig *node)
         node->pattern = PATTERN_COUNTER;
     } else if (strcmp(pattern, "alternate") == 0) {
         node->pattern = PATTERN_ALTERNATE;
+    } else if (strcmp(pattern, "random") == 0) {
+        node->pattern = PATTERN_RANDOM;
     } else {
         return -1;
     }
@@ -81,8 +117,8 @@ int parse_node(const char *arg, NodeConfig *node)
     return 0;
 }
 
-// Construct payload based on the configured pattern
-void build_frame(const NodeConfig *node, struct can_frame *frame)
+// Construct the next frame for a node
+void build_frame(NodeConfig *node, struct can_frame *frame)
 {
     memset(frame, 0, sizeof(*frame));
 
@@ -103,31 +139,77 @@ void build_frame(const NodeConfig *node, struct can_frame *frame)
                 frame->data[i] = (node->sent % 2 == 0)
                     ? 0xAA : 0x55;
                 break;
+
+            case PATTERN_RANDOM:
+                frame->data[i] =
+                    (uint8_t)(prng_next(&node->rng_state) & 0xFF);
+                break;
         }
     }
 }
 
 int main(int argc, char *argv[])
 {
-    if (argc < 2 || argc > MAX_NODES + 1) {
+    NodeConfig nodes[MAX_NODES] = {0};
+    int num_nodes = 0;
+    uint32_t seed = 1;
+
+    // Parse optional seed and CAN node configurations
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--seed") == 0) {
+            if (++i >= argc) {
+                fprintf(stderr, "Missing seed value\n");
+                return 1;
+            }
+
+            char *end;
+            errno = 0;
+            unsigned long value = strtoul(argv[i], &end, 10);
+
+            if (errno != 0 || *argv[i] == '\0' ||
+                *end != '\0' || value > UINT32_MAX) {
+                fprintf(stderr, "Invalid seed\n");
+                return 1;
+            }
+
+            seed = (uint32_t)value;
+        } else {
+            if (num_nodes >= MAX_NODES) {
+                fprintf(stderr, "Too many CAN nodes\n");
+                return 1;
+            }
+
+            if (parse_node(argv[i], &nodes[num_nodes]) < 0) {
+                fprintf(stderr, "Invalid node: %s\n", argv[i]);
+                return 1;
+            }
+
+            for (int j = 0; j < num_nodes; j++) {
+                if (nodes[j].can_id == nodes[num_nodes].can_id) {
+                    fprintf(stderr, "Duplicate CAN ID\n");
+                    return 1;
+                }
+            }
+
+            num_nodes++;
+        }
+    }
+
+    if (num_nodes == 0) {
         fprintf(stderr,
-            "Usage: %s ID:RATE:DLC:PATTERN [...]\n"
-            "Patterns: fixed, counter, alternate\n",
+            "Usage: %s [--seed NUMBER] ID:RATE:DLC:PATTERN [...]\n"
+            "Patterns: fixed, counter, alternate, random\n",
             argv[0]);
         return 1;
     }
 
-    int num_nodes = argc - 1;
-    NodeConfig nodes[MAX_NODES] = {0};
-
+    // Initialize each node's independent PRNG
     for (int i = 0; i < num_nodes; i++) {
-        if (parse_node(argv[i + 1], &nodes[i]) < 0) {
-            fprintf(stderr, "Invalid node: %s\n", argv[i + 1]);
-            return 1;
-        }
+        nodes[i].rng_state =
+            make_node_seed(seed, nodes[i].can_id);
     }
 
-    // Open CAN socket
+    // Create raw SocketCAN socket
     int sock = socket(PF_CAN, SOCK_RAW, CAN_RAW);
 
     if (sock < 0) {
@@ -159,21 +241,23 @@ int main(int argc, char *argv[])
         nodes[i].next_send_ns = start_ns;
     }
 
-    printf("Starting %d simulated CAN nodes\n", num_nodes);
+    printf("Starting %d CAN nodes (seed=%u)\n",
+           num_nodes, seed);
 
     int completed = 0;
 
     while (completed < num_nodes) {
         int selected = -1;
 
-        // Find the node with the earliest send deadline
+        // Select node with earliest send deadline
         for (int i = 0; i < num_nodes; i++) {
             if (nodes[i].sent >= FRAMES_PER_NODE) {
                 continue;
             }
 
             if (selected == -1 ||
-                nodes[i].next_send_ns < nodes[selected].next_send_ns) {
+                nodes[i].next_send_ns <
+                nodes[selected].next_send_ns) {
                 selected = i;
             }
         }
@@ -184,7 +268,6 @@ int main(int argc, char *argv[])
 
         NodeConfig *node = &nodes[selected];
 
-        // Wait until the node is due
         uint64_t now = get_time_ns();
 
         if (now < node->next_send_ns) {
@@ -197,7 +280,6 @@ int main(int argc, char *argv[])
 
             while (nanosleep(&delay, &delay) < 0 &&
                    errno == EINTR) {
-                // Continue waiting after interruption
             }
         }
 
@@ -218,11 +300,19 @@ int main(int argc, char *argv[])
 
         node->sent++;
 
-        printf("ID=0x%03X Frame=%u DLC=%u\n",
-               node->can_id, node->sent, node->dlc);
+        // Print payload in hexadecimal for verification
+        printf("ID=0x%03X Frame=%u Data=",
+               node->can_id, node->sent);
 
-        // Temporary relative scheduling
-        node->next_send_ns = get_time_ns() + node->interval_ns;
+        for (int i = 0; i < frame.can_dlc; i++) {
+            printf("%02X", frame.data[i]);
+        }
+
+        printf("\n");
+
+        // Relative pacing (replaced in Step 4.4)
+        node->next_send_ns =
+            get_time_ns() + node->interval_ns;
 
         if (node->sent == FRAMES_PER_NODE) {
             completed++;

@@ -4,6 +4,6 @@ read_log
 replay
 capture_mutex
 capture_ringbuff
-traffic_gen
 *.bin
 traffic_gen
+*.txt
