@@ -8,7 +8,6 @@
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
-#include <limits.h>
 
 #include <sys/socket.h>
 #include <net/if.h>
@@ -16,7 +15,6 @@
 #include <linux/can/raw.h>
 
 #define MAX_NODES 32
-#define FRAMES_PER_NODE 10
 #define NS_PER_SEC 1000000000ULL
 #define NS_PER_MS 1000000ULL
 #define NS_PER_US 1000ULL
@@ -41,15 +39,18 @@ typedef struct {
     uint64_t nominal_ns;
     uint64_t next_send_ns;
 
-    uint32_t sent;
+    uint64_t attempts;
+    uint64_t sent;
     uint64_t skipped;
+    uint64_t send_errors;
+    uint64_t enobufs;
 
     int has_silence;
     uint64_t silent_start_ns;
     uint64_t silent_end_ns;
 } NodeConfig;
 
-// Read current monotonic time
+// Get monotonic time in nanoseconds
 uint64_t get_time_ns(void)
 {
     struct timespec ts;
@@ -71,7 +72,7 @@ uint32_t prng_next(uint32_t *state)
     return x;
 }
 
-// Derive an independent nonzero PRNG state
+// Generate independent PRNG state for each CAN ID
 uint32_t make_node_seed(uint32_t seed, uint32_t id)
 {
     uint32_t x = seed ^ (id * 0x9E3779B9u);
@@ -146,7 +147,7 @@ int parse_node(const char *arg, NodeConfig *node)
     return 0;
 }
 
-// Parse silent window: ID:START_MS:DURATION_MS
+// Parse ID:START_MS:DURATION_MS
 int parse_silence(const char *arg,
                   uint32_t *id,
                   uint32_t *start_ms,
@@ -170,7 +171,7 @@ int parse_silence(const char *arg,
     return 0;
 }
 
-// Construct CAN payload
+// Construct CAN frame
 void build_frame(NodeConfig *node, struct can_frame *frame)
 {
     memset(frame, 0, sizeof(*frame));
@@ -185,12 +186,12 @@ void build_frame(NodeConfig *node, struct can_frame *frame)
                 break;
 
             case PATTERN_COUNTER:
-                frame->data[i] = (uint8_t)node->sent;
+                frame->data[i] = (uint8_t)node->attempts;
                 break;
 
             case PATTERN_ALTERNATE:
                 frame->data[i] =
-                    (node->sent % 2 == 0) ? 0xAA : 0x55;
+                    (node->attempts % 2 == 0) ? 0xAA : 0x55;
                 break;
 
             case PATTERN_RANDOM:
@@ -201,7 +202,7 @@ void build_frame(NodeConfig *node, struct can_frame *frame)
     }
 }
 
-// Sleep until an absolute deadline
+// Sleep until an absolute monotonic deadline
 int sleep_until_ns(uint64_t deadline_ns)
 {
     struct timespec deadline = {
@@ -229,7 +230,7 @@ int sleep_until_ns(uint64_t deadline_ns)
     return 0;
 }
 
-// Apply deterministic jitter to a scheduled deadline
+// Apply deterministic jitter to a deadline
 uint64_t jittered_deadline(NodeConfig *node,
                            uint64_t start_ns,
                            uint32_t jitter_us)
@@ -246,54 +247,70 @@ uint64_t jittered_deadline(NodeConfig *node,
 
     int64_t offset_ns = offset_us * (int64_t)NS_PER_US;
 
-    uint64_t deadline;
-
     if (offset_ns < 0) {
         uint64_t magnitude = (uint64_t)(-offset_ns);
 
-        if (node->nominal_ns < start_ns ||
-            node->nominal_ns - start_ns < magnitude) {
-            deadline = start_ns;
-        } else {
-            deadline = node->nominal_ns - magnitude;
-        }
-    } else {
-        deadline = node->nominal_ns + (uint64_t)offset_ns;
-    }
-
-    return deadline;
-}
-
-// Check whether a scheduled slot is inside silence window
-int is_silent(const NodeConfig *node, uint64_t start_ns)
-{
-    if (!node->has_silence) {
-        return 0;
-    }
-
-    uint64_t elapsed_ns = node->nominal_ns - start_ns;
-
-    return elapsed_ns >= node->silent_start_ns &&
-           elapsed_ns < node->silent_end_ns;
-}
-
-// Advance to next valid transmission slot
-void advance_node(NodeConfig *node,
-                  uint64_t start_ns,
-                  uint32_t jitter_us)
-{
-    while (1) {
-        node->nominal_ns += node->interval_ns;
-
-        if (is_silent(node, start_ns)) {
-            node->skipped++;
-            continue;
+        if (node->nominal_ns - start_ns < magnitude) {
+            return start_ns;
         }
 
-        node->next_send_ns =
-            jittered_deadline(node, start_ns, jitter_us);
+        return node->nominal_ns - magnitude;
+    }
+
+    return node->nominal_ns + (uint64_t)offset_ns;
+}
+
+// Prepare a node's next eligible scheduled transmission
+void schedule_node(NodeConfig *node,
+                   uint64_t start_ns,
+                   uint64_t end_deadline_ns,
+                   uint32_t jitter_us)
+{
+    // Skip silent slots without looping through every slot
+    if (node->has_silence) {
+        uint64_t offset = node->nominal_ns - start_ns;
+
+        if (offset >= node->silent_start_ns &&
+            offset < node->silent_end_ns) {
+
+            uint64_t remaining =
+                node->silent_end_ns - offset;
+
+            uint64_t slots =
+                1 + (remaining - 1) / node->interval_ns;
+
+            // Do not count slots beyond a duration limit
+            if (end_deadline_ns != 0) {
+                uint64_t end_offset =
+                    end_deadline_ns - start_ns;
+
+                if (offset >= end_offset) {
+                    slots = 0;
+                } else {
+                    uint64_t available =
+                        1 + (end_offset - offset - 1)
+                            / node->interval_ns;
+
+                    if (slots > available) {
+                        slots = available;
+                    }
+                }
+            }
+
+            node->skipped += slots;
+            node->nominal_ns +=
+                slots * node->interval_ns;
+        }
+    }
+
+    if (end_deadline_ns != 0 &&
+        node->nominal_ns >= end_deadline_ns) {
+        node->next_send_ns = UINT64_MAX;
         return;
     }
+
+    node->next_send_ns =
+        jittered_deadline(node, start_ns, jitter_us);
 }
 
 int main(int argc, char *argv[])
@@ -303,16 +320,21 @@ int main(int argc, char *argv[])
 
     uint32_t seed = 1;
     uint32_t jitter_us = 0;
+    uint32_t count = 10;
+    uint32_t duration = 0;
+
     int unthrottled = 0;
+    int quiet = 0;
+    int count_specified = 0;
+    int duration_specified = 0;
 
     uint32_t silent_id = 0;
     uint32_t silent_start_ms = 0;
     uint32_t silent_duration_ms = 0;
     int silence_requested = 0;
 
-    // Parse CLI arguments
+    // Parse command-line arguments
     for (int i = 1; i < argc; i++) {
-
         if (strcmp(argv[i], "--seed") == 0) {
             if (++i >= argc ||
                 parse_u32(argv[i], &seed) < 0) {
@@ -334,11 +356,35 @@ int main(int argc, char *argv[])
                               &silent_id,
                               &silent_start_ms,
                               &silent_duration_ms) < 0) {
-                fprintf(stderr, "Invalid silence configuration\n");
+                fprintf(stderr,
+                        "Invalid silence configuration\n");
                 return 1;
             }
 
             silence_requested = 1;
+
+        } else if (strcmp(argv[i], "--count") == 0) {
+            if (++i >= argc ||
+                parse_u32(argv[i], &count) < 0 ||
+                count == 0) {
+                fprintf(stderr, "Invalid count\n");
+                return 1;
+            }
+
+            count_specified = 1;
+
+        } else if (strcmp(argv[i], "--duration") == 0) {
+            if (++i >= argc ||
+                parse_u32(argv[i], &duration) < 0 ||
+                duration == 0) {
+                fprintf(stderr, "Invalid duration\n");
+                return 1;
+            }
+
+            duration_specified = 1;
+
+        } else if (strcmp(argv[i], "--quiet") == 0) {
+            quiet = 1;
 
         } else if (strcmp(argv[i], "--unthrottled") == 0) {
             unthrottled = 1;
@@ -350,6 +396,7 @@ int main(int argc, char *argv[])
                 return 1;
             }
 
+            // Reject duplicate CAN IDs
             for (int j = 0; j < num_nodes; j++) {
                 if (nodes[j].can_id == nodes[num_nodes].can_id) {
                     fprintf(stderr, "Duplicate CAN ID\n");
@@ -363,16 +410,24 @@ int main(int argc, char *argv[])
 
     if (num_nodes == 0) {
         fprintf(stderr,
-            "Usage: %s [--seed N] [--jitter-us N] "
-            "[--silent ID:START_MS:DURATION_MS] "
-            "[--unthrottled] ID:RATE:DLC:PATTERN [...]\n",
+            "Usage: %s [--seed N] [--count N | --duration SEC]\n"
+            "       [--quiet] [--unthrottled] [--jitter-us N]\n"
+            "       [--silent ID:START_MS:DURATION_MS]\n"
+            "       ID:RATE:DLC:PATTERN [...]\n"
+            "Patterns: fixed, counter, alternate, random\n",
             argv[0]);
+        return 1;
+    }
+
+    if (count_specified && duration_specified) {
+        fprintf(stderr,
+                "Use --count or --duration, not both\n");
         return 1;
     }
 
     if (unthrottled && (jitter_us > 0 || silence_requested)) {
         fprintf(stderr,
-            "Jitter and silence require paced mode\n");
+                "Jitter and silence require paced mode\n");
         return 1;
     }
 
@@ -389,12 +444,11 @@ int main(int argc, char *argv[])
             make_node_seed(seed ^ 0xA5A5A5A5u,
                            node->can_id);
 
-        // Keep scheduled slots in their original order
         if ((uint64_t)jitter_us * 2 * NS_PER_US >=
             node->interval_ns) {
             fprintf(stderr,
-                "Jitter too large for ID=0x%03X\n",
-                node->can_id);
+                    "Jitter too large for ID=0x%03X\n",
+                    node->can_id);
             return 1;
         }
 
@@ -444,12 +498,21 @@ int main(int argc, char *argv[])
     }
 
     uint64_t start_ns = get_time_ns();
+    uint64_t end_deadline_ns = 0;
 
+    if (duration_specified) {
+        end_deadline_ns =
+            start_ns + (uint64_t)duration * NS_PER_SEC;
+    }
+
+    // Initialize scheduled deadlines
     for (int i = 0; i < num_nodes; i++) {
         nodes[i].nominal_ns = start_ns;
 
-        nodes[i].next_send_ns =
-            jittered_deadline(&nodes[i], start_ns, jitter_us);
+        if (!unthrottled) {
+            schedule_node(&nodes[i], start_ns,
+                          end_deadline_ns, jitter_us);
+        }
     }
 
     printf("Starting %d CAN nodes (seed=%u, mode=%s)\n",
@@ -467,25 +530,41 @@ int main(int argc, char *argv[])
                silent_duration_ms);
     }
 
-    int completed = 0;
     int round_robin = 0;
 
-    while (completed < num_nodes) {
+    // Main transmission loop
+    while (1) {
         int selected = -1;
 
+        if (duration_specified &&
+            get_time_ns() >= end_deadline_ns) {
+            break;
+        }
+
         if (unthrottled) {
+            // Rotate fairly between nodes
             for (int j = 0; j < num_nodes; j++) {
                 int i = (round_robin + j) % num_nodes;
 
-                if (nodes[i].sent < FRAMES_PER_NODE) {
-                    selected = i;
-                    round_robin = (i + 1) % num_nodes;
-                    break;
+                if (!duration_specified &&
+                    nodes[i].attempts >= count) {
+                    continue;
                 }
+
+                selected = i;
+                round_robin = (i + 1) % num_nodes;
+                break;
             }
+
         } else {
+            // Select earliest scheduled deadline
             for (int i = 0; i < num_nodes; i++) {
-                if (nodes[i].sent >= FRAMES_PER_NODE) {
+                if (!duration_specified &&
+                    nodes[i].attempts >= count) {
+                    continue;
+                }
+
+                if (nodes[i].next_send_ns == UINT64_MAX) {
                     continue;
                 }
 
@@ -504,45 +583,70 @@ int main(int argc, char *argv[])
         NodeConfig *node = &nodes[selected];
 
         if (!unthrottled) {
+            if (duration_specified &&
+                node->next_send_ns >= end_deadline_ns) {
+                if (sleep_until_ns(end_deadline_ns) < 0) {
+                    close(sock);
+                    return 1;
+                }
+                break;
+            }
+
             if (sleep_until_ns(node->next_send_ns) < 0) {
                 close(sock);
                 return 1;
+            }
+
+            if (duration_specified &&
+                get_time_ns() >= end_deadline_ns) {
+                break;
             }
         }
 
         struct can_frame frame;
         build_frame(node, &frame);
 
-        ssize_t bytes = write(sock, &frame, sizeof(frame));
+        // Nonblocking send to observe send-buffer congestion
+        ssize_t bytes = send(
+            sock, &frame, sizeof(frame), MSG_DONTWAIT
+        );
 
-        if (bytes != sizeof(frame)) {
-            if (bytes < 0) {
-                perror("write");
-            } else {
-                fprintf(stderr, "Incomplete CAN frame write\n");
+        node->attempts++;
+
+        if (bytes == sizeof(frame)) {
+            node->sent++;
+
+            if (!quiet) {
+                printf("ID=0x%03X Frame=%llu Data=",
+                       node->can_id,
+                       (unsigned long long)node->attempts);
+
+                for (int j = 0; j < frame.can_dlc; j++) {
+                    printf("%02X", frame.data[j]);
+                }
+
+                printf("\n");
             }
 
-            close(sock);
-            return 1;
+        } else {
+            node->send_errors++;
+
+            if (bytes < 0 && errno == ENOBUFS) {
+                node->enobufs++;
+            }
+
+            if (bytes < 0 && errno != ENOBUFS &&
+                errno != EAGAIN && errno != EWOULDBLOCK) {
+                perror("send");
+            }
         }
 
-        node->sent++;
-
-        printf("ID=0x%03X Frame=%u Data=",
-               node->can_id, node->sent);
-
-        for (int i = 0; i < frame.can_dlc; i++) {
-            printf("%02X", frame.data[i]);
-        }
-
-        printf("\n");
-
+        // Advance scheduled slot regardless of send success
         if (!unthrottled) {
-            advance_node(node, start_ns, jitter_us);
-        }
+            node->nominal_ns += node->interval_ns;
 
-        if (node->sent == FRAMES_PER_NODE) {
-            completed++;
+            schedule_node(node, start_ns,
+                          end_deadline_ns, jitter_us);
         }
     }
 
@@ -551,17 +655,49 @@ int main(int argc, char *argv[])
     double elapsed =
         (double)(end_ns - start_ns) / NS_PER_SEC;
 
+    uint64_t total_sent = 0;
+    uint64_t total_errors = 0;
+    uint64_t total_enobufs = 0;
+
     printf("\nTransmission complete:\n");
+    printf("Mode: %s\n",
+           unthrottled ? "unthrottled" : "paced");
+    printf("Elapsed: %.6f seconds\n", elapsed);
 
     for (int i = 0; i < num_nodes; i++) {
-        printf("ID=0x%03X Target=%u fps Sent=%u Skipped=%llu\n",
-               nodes[i].can_id,
-               nodes[i].rate,
-               nodes[i].sent,
-               (unsigned long long)nodes[i].skipped);
+        NodeConfig *node = &nodes[i];
+
+        double achieved =
+            elapsed > 0 ? node->sent / elapsed : 0.0;
+
+        printf("\nID=0x%03X\n", node->can_id);
+        printf("  Target:      %u fps\n", node->rate);
+        printf("  Achieved:    %.2f fps\n", achieved);
+        printf("  Attempts:    %llu\n",
+               (unsigned long long)node->attempts);
+        printf("  Sent:        %llu\n",
+               (unsigned long long)node->sent);
+        printf("  Skipped:     %llu\n",
+               (unsigned long long)node->skipped);
+        printf("  Errors:      %llu\n",
+               (unsigned long long)node->send_errors);
+        printf("  ENOBUFS:     %llu\n",
+               (unsigned long long)node->enobufs);
+
+        total_sent += node->sent;
+        total_errors += node->send_errors;
+        total_enobufs += node->enobufs;
     }
 
-    printf("Elapsed: %.6f seconds\n", elapsed);
+    printf("\nTOTAL:\n");
+    printf("  Frames sent: %llu\n",
+           (unsigned long long)total_sent);
+    printf("  Throughput:  %.2f fps\n",
+           elapsed > 0 ? total_sent / elapsed : 0.0);
+    printf("  Send errors: %llu\n",
+           (unsigned long long)total_errors);
+    printf("  ENOBUFS:     %llu\n",
+           (unsigned long long)total_enobufs);
 
     close(sock);
     return 0;
