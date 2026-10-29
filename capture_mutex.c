@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include "latency_hist.h"
 
 #define CAPACITY 4096
 
@@ -39,6 +40,7 @@ typedef struct {
     FILE *output;
     Queue queue;
     uint64_t received, queued, dropped_full, written;
+    LatencyHistogram latency;
     uint64_t kernel_drops;
     uint32_t previous_overflow;
     int have_overflow;
@@ -165,6 +167,7 @@ static void *consumer(void *arg) {
             stop_requested = 1;
             break;
         }
+        latency_record(&ctx->latency, record.timestamp_ns, monotonic_ns());
         ctx->written++;
     }
     return NULL;
@@ -246,6 +249,7 @@ int main(int argc, char **argv) {
            (unsigned long long)ctx->dropped_full, (unsigned long long)ctx->written);
     printf("Elapsed (including drain): %.3f s | Written throughput: %.0f frames/s | Log rate: %.2f MiB/s\n",
            elapsed_s, frames_per_s, mib_per_s);
+    latency_print_summary(&ctx->latency);
     if (ctx->received != ctx->queued + ctx->dropped_full ||
         ctx->queued != ctx->written)
         fprintf(stderr, "WARNING: incomplete queue-to-file delivery\n");
