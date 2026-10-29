@@ -7,3 +7,4 @@ capture_ringbuff
 *.bin
 traffic_gen
 *.txt
+*.csv

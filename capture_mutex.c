@@ -174,8 +174,8 @@ static void *consumer(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) {
-        fprintf(stderr, "Usage: %s <interface> <output.bin>\n", argv[0]);
+    if (argc != 3 && argc != 4) {
+        fprintf(stderr, "Usage: %s <interface> <output.bin> [latency.csv]\n", argv[0]);
         return 1;
     }
     struct sigaction sa = {.sa_handler = handle_signal};
@@ -250,13 +250,18 @@ int main(int argc, char **argv) {
     printf("Elapsed (including drain): %.3f s | Written throughput: %.0f frames/s | Log rate: %.2f MiB/s\n",
            elapsed_s, frames_per_s, mib_per_s);
     latency_print_summary(&ctx->latency);
+    int csv_error = 0;
+    if (argc == 4) {
+        csv_error = latency_export_csv(&ctx->latency, argv[3]) != 0;
+        if (!csv_error) printf("Latency histogram CSV: %s\n", argv[3]);
+    }
     if (ctx->received != ctx->queued + ctx->dropped_full ||
         ctx->queued != ctx->written)
         fprintf(stderr, "WARNING: incomplete queue-to-file delivery\n");
     pthread_cond_destroy(&ctx->queue.not_empty);
     pthread_mutex_destroy(&ctx->queue.mutex);
     close(ctx->socket_fd);
-    int failed = ctx->write_error || ctx->receive_error || flush_error != 0;
+    int failed = ctx->write_error || ctx->receive_error || flush_error != 0 || csv_error;
     free(ctx);
     return failed ? 1 : 0;
 }

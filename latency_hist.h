@@ -1,3 +1,4 @@
+
 #ifndef CANBENCH_LATENCY_H
 #define CANBENCH_LATENCY_H
 
@@ -57,6 +58,26 @@ static inline void latency_print_summary(const LatencyHistogram *hist) {
                (double)hist->max_ns / 1000.0,
                (unsigned long long)hist->samples);
     else printf(" | max=n/a | samples=0\n");
+}
+
+/* Export only populated buckets to keep files small. The overflow row
+   covers all latencies >= 65536 us; it has no finite upper bound. */
+static inline int latency_export_csv(const LatencyHistogram *hist,
+                                     const char *path) {
+    FILE *fp = fopen(path, "w");
+    if (!fp) { perror("latency CSV fopen"); return -1; }
+    int error = fprintf(fp, "lower_us,upper_us,count\n") < 0;
+    for (uint32_t i = 0; i < LATENCY_BUCKETS && !error; ++i) {
+        if (hist->buckets[i] != 0)
+            error = fprintf(fp, "%u,%u,%llu\n", i, i + 1u,
+                            (unsigned long long)hist->buckets[i]) < 0;
+    }
+    if (!error && hist->buckets[LATENCY_BUCKETS] != 0)
+        error = fprintf(fp, "65536,inf,%llu\n",
+                        (unsigned long long)hist->buckets[LATENCY_BUCKETS]) < 0;
+    if (fclose(fp) != 0) error = 1;
+    if (error) { fprintf(stderr, "Failed to write latency CSV: %s\n", path); return -1; }
+    return 0;
 }
 
 #endif
