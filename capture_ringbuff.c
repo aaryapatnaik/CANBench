@@ -18,6 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "latency_hist.h"
+#include "throughput_interval.h"
 
 #define CAPACITY 4096u /* Power of two for inexpensive indexing. */
 
@@ -46,6 +47,7 @@ typedef struct {
     _Atomic bool abort_requested;
     uint64_t received, queued, dropped_full, written;
     LatencyHistogram latency;
+    ThroughputIntervals throughput;
     uint64_t kernel_drops;
     uint32_t previous_overflow;
     bool have_overflow;
@@ -168,7 +170,9 @@ static void *consumer(void *arg) {
                 atomic_store_explicit(&ctx->abort_requested, true, memory_order_relaxed);
                 break;
             }
-            latency_record(&ctx->latency, record.timestamp_ns, monotonic_ns());
+            uint64_t write_ns = monotonic_ns();
+            latency_record(&ctx->latency, record.timestamp_ns, write_ns);
+            throughput_record(&ctx->throughput, write_ns);
             ctx->written++;
             continue;
         }
@@ -181,7 +185,9 @@ static void *consumer(void *arg) {
                 atomic_store_explicit(&ctx->abort_requested, true, memory_order_relaxed);
                 break;
             }
-            latency_record(&ctx->latency, record.timestamp_ns, monotonic_ns());
+            uint64_t write_ns = monotonic_ns();
+            latency_record(&ctx->latency, record.timestamp_ns, write_ns);
+            throughput_record(&ctx->throughput, write_ns);
             ctx->written++;
             continue;
         }
@@ -191,8 +197,8 @@ static void *consumer(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3 && argc != 4) {
-        fprintf(stderr, "Usage: %s <interface> <output.bin> [latency.csv]\n", argv[0]);
+    if (argc < 3 || argc > 5) {
+        fprintf(stderr, "Usage: %s <interface> <output.bin> [latency.csv] [throughput.csv]\n", argv[0]);
         return 1;
     }
     struct sigaction sa = {.sa_handler = handle_signal};
@@ -236,6 +242,7 @@ int main(int argc, char **argv) {
 
     /* Wall-clock measurement includes shutdown drain and fclose. */
     uint64_t benchmark_start_ns = monotonic_ns();
+    ctx->throughput.start_ns = benchmark_start_ns;
     pthread_t prod, cons;
     int err = pthread_create(&cons, NULL, consumer, ctx);
     if (err != 0) {
@@ -266,9 +273,14 @@ int main(int argc, char **argv) {
            elapsed_s, frames_per_s, mib_per_s);
     latency_print_summary(&ctx->latency);
     int csv_error = 0;
-    if (argc == 4) {
+    if (argc >= 4) {
         csv_error = latency_export_csv(&ctx->latency, argv[3]) != 0;
         if (!csv_error) printf("Latency histogram CSV: %s\n", argv[3]);
+    }
+    if (argc == 5) {
+        int throughput_error = throughput_export_csv(&ctx->throughput, benchmark_end_ns, argv[4]) != 0;
+        if (!throughput_error) printf("Throughput interval CSV: %s\n", argv[4]);
+        csv_error |= throughput_error;
     }
     if (ctx->received != ctx->queued + ctx->dropped_full || ctx->queued != ctx->written)
         fprintf(stderr, "WARNING: incomplete queue-to-file delivery\n");
