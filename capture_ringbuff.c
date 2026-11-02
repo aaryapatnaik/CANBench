@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include "latency_hist.h"
 #include "throughput_interval.h"
+#include "jitter_per_id.h"
 
 #define CAPACITY 4096u /* Power of two for inexpensive indexing. */
 
@@ -48,6 +49,7 @@ typedef struct {
     uint64_t received, queued, dropped_full, written;
     LatencyHistogram latency;
     ThroughputIntervals throughput;
+    JitterTable jitter;
     uint64_t kernel_drops;
     uint32_t previous_overflow;
     bool have_overflow;
@@ -146,6 +148,7 @@ static void *producer(void *arg) {
         record.sequence = sequence++;
         record.dlc = frame.can_dlc;
         memcpy(record.data, frame.data, sizeof(record.data));
+        jitter_record(&ctx->jitter, record.can_id, record.timestamp_ns);
         ctx->received++;
         if (ring_push(&ctx->ring, &record)) ctx->queued++;
         else ctx->dropped_full++;
@@ -197,8 +200,8 @@ static void *consumer(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3 || argc > 5) {
-        fprintf(stderr, "Usage: %s <interface> <output.bin> [latency.csv] [throughput.csv]\n", argv[0]);
+    if (argc < 3 || argc > 6) {
+        fprintf(stderr, "Usage: %s <interface> <output.bin> [latency.csv] [throughput.csv] [jitter.csv]\n", argv[0]);
         return 1;
     }
     struct sigaction sa = {.sa_handler = handle_signal};
@@ -272,15 +275,21 @@ int main(int argc, char **argv) {
     printf("Elapsed (including drain): %.3f s | Written throughput: %.0f frames/s | Log rate: %.2f MiB/s\n",
            elapsed_s, frames_per_s, mib_per_s);
     latency_print_summary(&ctx->latency);
+    jitter_print_summary(&ctx->jitter);
     int csv_error = 0;
     if (argc >= 4) {
         csv_error = latency_export_csv(&ctx->latency, argv[3]) != 0;
         if (!csv_error) printf("Latency histogram CSV: %s\n", argv[3]);
     }
-    if (argc == 5) {
+    if (argc >= 5) {
         int throughput_error = throughput_export_csv(&ctx->throughput, benchmark_end_ns, argv[4]) != 0;
         if (!throughput_error) printf("Throughput interval CSV: %s\n", argv[4]);
         csv_error |= throughput_error;
+    }
+    if (argc == 6) {
+        int jitter_error = jitter_export_csv(&ctx->jitter, argv[5]) != 0;
+        if (!jitter_error) printf("Per-ID jitter CSV: %s\n", argv[5]);
+        csv_error |= jitter_error;
     }
     if (ctx->received != ctx->queued + ctx->dropped_full || ctx->queued != ctx->written)
         fprintf(stderr, "WARNING: incomplete queue-to-file delivery\n");
