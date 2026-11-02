@@ -18,6 +18,7 @@
 #include "latency_hist.h"
 #include "throughput_interval.h"
 #include "jitter_per_id.h"
+#include "cpu_usage.h"
 
 #define CAPACITY 4096
 
@@ -221,6 +222,14 @@ int main(int argc, char **argv) {
     if (!ctx->output) { perror("fopen"); close(ctx->socket_fd); free(ctx); return 1; }
     pthread_mutex_init(&ctx->queue.mutex, NULL);
     pthread_cond_init(&ctx->queue.not_empty, NULL);
+    /* CPU baseline before launching threads; include drain and fclose. */
+    CpuUsage cpu_usage;
+    if (cpu_usage_start(&cpu_usage) != 0) {
+        fclose(ctx->output);
+        close(ctx->socket_fd);
+        free(ctx);
+        return 1;
+    }
     /* Wall-clock measurement includes shutdown drain and fclose. */
     uint64_t benchmark_start_ns = monotonic_ns();
     ctx->throughput.start_ns = benchmark_start_ns;
@@ -257,6 +266,7 @@ int main(int argc, char **argv) {
            (unsigned long long)ctx->dropped_full, (unsigned long long)ctx->written);
     printf("Elapsed (including drain): %.3f s | Written throughput: %.0f frames/s | Log rate: %.2f MiB/s\n",
            elapsed_s, frames_per_s, mib_per_s);
+    int cpu_error = cpu_usage_print(&cpu_usage, ctx->written, elapsed_s) != 0;
     latency_print_summary(&ctx->latency);
     jitter_print_summary(&ctx->jitter);
     int csv_error = 0;
@@ -280,7 +290,7 @@ int main(int argc, char **argv) {
     pthread_cond_destroy(&ctx->queue.not_empty);
     pthread_mutex_destroy(&ctx->queue.mutex);
     close(ctx->socket_fd);
-    int failed = ctx->write_error || ctx->receive_error || flush_error != 0 || csv_error;
+    int failed = ctx->write_error || ctx->receive_error || flush_error != 0 || csv_error || cpu_error;
     free(ctx);
     return failed ? 1 : 0;
 }
