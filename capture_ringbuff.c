@@ -21,6 +21,7 @@
 #include "throughput_interval.h"
 #include "jitter_per_id.h"
 #include "cpu_usage.h"
+#include "rss_sampler.h"
 
 #define CAPACITY 4096u /* Power of two for inexpensive indexing. */
 
@@ -201,8 +202,8 @@ static void *consumer(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3 || argc > 6) {
-        fprintf(stderr, "Usage: %s <interface> <output.bin> [latency.csv] [throughput.csv] [jitter.csv]\n", argv[0]);
+    if (argc < 3 || argc > 7) {
+        fprintf(stderr, "Usage: %s <interface> <output.bin> [latency.csv] [throughput.csv] [jitter.csv] [memory.csv]\n", argv[0]);
         return 1;
     }
     struct sigaction sa = {.sa_handler = handle_signal};
@@ -268,11 +269,22 @@ int main(int argc, char **argv) {
         pthread_join(cons, NULL);
         fclose(ctx->output); close(ctx->socket_fd); free(ctx); return 1;
     }
+    RssSampler sampler;
+    int rss_started = 0;
+    int rss_error = 0;
+    if (argc == 7) {
+        rss_started = rss_sampler_start(&sampler, argv[6]) == 0;
+        if (!rss_started) rss_error = 1;
+    }
     printf("Capturing on %s (lock-free SPSC); press Ctrl+C to stop\n", argv[1]);
     fflush(stdout);
     pthread_join(prod, NULL);
     pthread_join(cons, NULL);
     int flush_error = fclose(ctx->output);
+    if (rss_started) {
+        if (rss_sampler_stop(&sampler) != 0) rss_error = 1;
+        else printf("Memory RSS CSV: %s\n", argv[6]);
+    }
     uint64_t benchmark_end_ns = monotonic_ns();
     double elapsed_s = (double)(benchmark_end_ns - benchmark_start_ns) / 1e9;
     double frames_per_s = elapsed_s > 0.0 ? (double)ctx->written / elapsed_s : 0.0;
@@ -296,7 +308,7 @@ int main(int argc, char **argv) {
         if (!throughput_error) printf("Throughput interval CSV: %s\n", argv[4]);
         csv_error |= throughput_error;
     }
-    if (argc == 6) {
+    if (argc >= 6) {
         int jitter_error = jitter_export_csv(&ctx->jitter, argv[5]) != 0;
         if (!jitter_error) printf("Per-ID jitter CSV: %s\n", argv[5]);
         csv_error |= jitter_error;
@@ -304,7 +316,7 @@ int main(int argc, char **argv) {
     if (ctx->received != ctx->queued + ctx->dropped_full || ctx->queued != ctx->written)
         fprintf(stderr, "WARNING: incomplete queue-to-file delivery\n");
     close(ctx->socket_fd);
-    int failed = ctx->write_error || ctx->receive_error || flush_error != 0 || csv_error || cpu_error;
+    int failed = ctx->write_error || ctx->receive_error || flush_error != 0 || csv_error || cpu_error || rss_error;
     free(ctx);
     return failed ? 1 : 0;
 }
