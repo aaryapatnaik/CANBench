@@ -22,6 +22,7 @@
 #include "jitter_per_id.h"
 #include "cpu_usage.h"
 #include "rss_sampler.h"
+#include "can_bus_stats.h"
 
 #define CAPACITY 4096u /* Power of two for inexpensive indexing. */
 
@@ -52,6 +53,7 @@ typedef struct {
     LatencyHistogram latency;
     ThroughputIntervals throughput;
     JitterTable jitter;
+    CanBusStats can_stats;
     uint64_t kernel_drops;
     uint32_t previous_overflow;
     bool have_overflow;
@@ -151,6 +153,7 @@ static void *producer(void *arg) {
         record.dlc = frame.can_dlc;
         memcpy(record.data, frame.data, sizeof(record.data));
         jitter_record(&ctx->jitter, record.can_id, record.timestamp_ns);
+        can_stats_record(&ctx->can_stats, record.can_id, record.dlc);
         ctx->received++;
         if (ring_push(&ctx->ring, &record)) ctx->queued++;
         else ctx->dropped_full++;
@@ -202,8 +205,8 @@ static void *consumer(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3 || argc > 7) {
-        fprintf(stderr, "Usage: %s <interface> <output.bin> [latency.csv] [throughput.csv] [jitter.csv] [memory.csv]\n", argv[0]);
+    if (argc < 3 || argc > 8) {
+        fprintf(stderr, "Usage: %s <interface> <output.bin> [latency.csv] [throughput.csv] [jitter.csv] [memory.csv] [can_stats.csv]\n", argv[0]);
         return 1;
     }
     struct sigaction sa = {.sa_handler = handle_signal};
@@ -217,6 +220,8 @@ int main(int argc, char **argv) {
     atomic_init(&ctx->ring.tail, 0);
     atomic_init(&ctx->ring.finished, false);
     atomic_init(&ctx->abort_requested, false);
+    ctx->can_stats.bitrate = can_stats_parse_bitrate();
+    if (!ctx->can_stats.bitrate) { free(ctx); return 1; }
     ctx->socket_fd = socket(PF_CAN, SOCK_RAW, CAN_RAW);
     if (ctx->socket_fd < 0) { perror("socket"); free(ctx); return 1; }
 
@@ -272,7 +277,7 @@ int main(int argc, char **argv) {
     RssSampler sampler;
     int rss_started = 0;
     int rss_error = 0;
-    if (argc == 7) {
+    if (argc >= 7) {
         rss_started = rss_sampler_start(&sampler, argv[6]) == 0;
         if (!rss_started) rss_error = 1;
     }
@@ -298,6 +303,7 @@ int main(int argc, char **argv) {
     int cpu_error = cpu_usage_print(&cpu_usage, ctx->written, elapsed_s) != 0;
     latency_print_summary(&ctx->latency);
     jitter_print_summary(&ctx->jitter);
+    can_stats_print(&ctx->can_stats, elapsed_s);
     int csv_error = 0;
     if (argc >= 4) {
         csv_error = latency_export_csv(&ctx->latency, argv[3]) != 0;
@@ -312,6 +318,11 @@ int main(int argc, char **argv) {
         int jitter_error = jitter_export_csv(&ctx->jitter, argv[5]) != 0;
         if (!jitter_error) printf("Per-ID jitter CSV: %s\n", argv[5]);
         csv_error |= jitter_error;
+    }
+    if (argc >= 8) {
+        int can_error = can_stats_export_csv(&ctx->can_stats, elapsed_s, argv[7]) != 0;
+        if (!can_error) printf("Per-ID CAN stats CSV: %s\n", argv[7]);
+        csv_error |= can_error;
     }
     if (ctx->received != ctx->queued + ctx->dropped_full || ctx->queued != ctx->written)
         fprintf(stderr, "WARNING: incomplete queue-to-file delivery\n");
