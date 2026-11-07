@@ -21,6 +21,7 @@
 #include "cpu_usage.h"
 #include "rss_sampler.h"
 #include "can_bus_stats.h"
+#include "dead_node.h"
 
 #define CAPACITY 4096
 
@@ -49,6 +50,7 @@ typedef struct {
     ThroughputIntervals throughput;
     JitterTable jitter;
     CanBusStats can_stats;
+    DeadNodeTable dead_nodes;
     uint64_t kernel_drops;
     uint32_t previous_overflow;
     int have_overflow;
@@ -71,14 +73,17 @@ static void *producer(void *arg) {
     uint32_t sequence = 0;
 
     while (!stop_requested) {
-        int ready = poll(&pfd, 1, 200);
+        int ready = poll(&pfd, 1, ctx->dead_nodes.count ? 10 : 200);
         if (ready < 0) {
             if (errno == EINTR) continue;
             perror("poll");
             ctx->receive_error = 1;
             break;
         }
-        if (ready == 0) continue;
+        if (ready == 0) {
+            dead_node_check(&ctx->dead_nodes, monotonic_ns());
+            continue;
+        }
         if (!(pfd.revents & POLLIN)) {
             fprintf(stderr, "CAN socket poll error (revents=0x%x)\n", pfd.revents);
             ctx->receive_error = 1;
@@ -131,6 +136,8 @@ static void *producer(void *arg) {
         record.sequence = sequence++;
         record.dlc = frame.can_dlc;
         memcpy(record.data, frame.data, sizeof(record.data));
+        dead_node_check(&ctx->dead_nodes, record.timestamp_ns);
+        dead_node_receive(&ctx->dead_nodes, record.can_id, record.timestamp_ns);
         jitter_record(&ctx->jitter, record.can_id, record.timestamp_ns);
         can_stats_record(&ctx->can_stats, record.can_id, record.dlc);
         ctx->received++;
@@ -186,8 +193,8 @@ static void *consumer(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3 || argc > 8) {
-        fprintf(stderr, "Usage: %s <interface> <output.bin> [latency.csv] [throughput.csv] [jitter.csv] [memory.csv] [can_stats.csv]\n", argv[0]);
+    if (argc < 3 || argc > 9) {
+        fprintf(stderr, "Usage: %s <interface> <output.bin> [latency.csv] [throughput.csv] [jitter.csv] [memory.csv] [can_stats.csv] [dead_nodes.csv]\n", argv[0]);
         return 1;
     }
     struct sigaction sa = {.sa_handler = handle_signal};
@@ -197,6 +204,7 @@ int main(int argc, char **argv) {
 
     Context *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) { perror("calloc"); return 1; }
+    if (dead_node_init(&ctx->dead_nodes) != 0) { free(ctx); return 1; }
     ctx->can_stats.bitrate = can_stats_parse_bitrate();
     if (!ctx->can_stats.bitrate) { free(ctx); return 1; }
     ctx->socket_fd = socket(PF_CAN, SOCK_RAW, CAN_RAW);
@@ -287,6 +295,7 @@ int main(int argc, char **argv) {
     latency_print_summary(&ctx->latency);
     jitter_print_summary(&ctx->jitter);
     can_stats_print(&ctx->can_stats, elapsed_s);
+    dead_node_print(&ctx->dead_nodes);
     int csv_error = 0;
     if (argc >= 4) {
         csv_error = latency_export_csv(&ctx->latency, argv[3]) != 0;
@@ -306,6 +315,11 @@ int main(int argc, char **argv) {
         int can_error = can_stats_export_csv(&ctx->can_stats, elapsed_s, argv[7]) != 0;
         if (!can_error) printf("Per-ID CAN stats CSV: %s\n", argv[7]);
         csv_error |= can_error;
+    }
+    if (argc >= 9) {
+        int dead_error = dead_node_export_csv(&ctx->dead_nodes, argv[8]) != 0;
+        if (!dead_error) printf("Dead-node CSV: %s\n", argv[8]);
+        csv_error |= dead_error;
     }
     if (ctx->received != ctx->queued + ctx->dropped_full ||
         ctx->queued != ctx->written)
