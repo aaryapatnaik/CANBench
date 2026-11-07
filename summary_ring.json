@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "implementation": "ring_buffer",
+  "interface": "vcan0",
+  "capture_failed": false,
+  "elapsed_s": 16.396038591,
+  "frames": {"received": 1000, "queued": 1000, "written": 1000, "kernel_drops_observed": 0, "queue_full_drops": 0},
+  "throughput": {"written_frames_per_s": 60.990342, "log_mib_per_s": 0.001396},
+  "latency": {"samples": 1000, "p50_upper_us": 79, "p95_upper_us": 160, "p99_upper_us": 243, "max_us": 1061.042, "percentile_overflow_threshold_us": 65536},
+  "cpu": {"user_s": 0.119269, "system_s": 0.608739, "total_s": 0.728008, "us_per_written_frame": 728.008000, "average_one_core_pct": 4.440146},
+  "context_switches": {"voluntary": 102780, "involuntary": 1, "total": 102781},
+  "memory": {"peak_rss_kib": 5904, "minor_faults": 280, "major_faults": 0},
+  "bus": {"bitrate_bps": 500000, "estimated_bits": 93448, "estimated_load_pct": 1.139885, "error_frames": 0, "untracked_frames": 0, "wire_load_measured": false},
+  "dead_nodes": {"threshold_multiplier": 3, "nodes": [
+    {"can_id": "0x123", "expected_period_ms": 10.000, "status": "SILENT", "frames": 1000, "silence_events": 1, "recoveries": 0}
+  ]}
+}
