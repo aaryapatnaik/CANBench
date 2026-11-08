@@ -1,7 +1,5 @@
-# Mac stuff
 .DS_Store
 
-# Compiled executables
 /capture
 /read_log
 /replay
@@ -9,28 +7,23 @@
 /capture_ringbuff
 /traffic_gen
 
-# Binary can logs and benchmark data
 *.bin
 
-# Generated tests/outputs
 *.txt
 *.csv
 
-# Python cache
 __pycache__/
 *.pyc
+benchmark_old.py
 
-# Editor files
 .vscode/
 .idea/
 *.swp
 *~
 
-# Temporary files
 *.tmp
 *.log
 
-# Non representative json summaries
 summary_*.json
 !summary_mutex.json
 !summary_ring.json
