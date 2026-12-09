@@ -1,11 +1,12 @@
 
 #!/usr/bin/env python3
-"""CANBench Phase 6.6: automated Markdown benchmark report."""
+"""CANBench Phase 6: reproducible Markdown benchmark report."""
 
 import argparse
 import csv
 import json
 import math
+import sys
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,12 +17,17 @@ DEFAULT_RESULTS = ROOT / "results" / "controlled"
 LOAD_ORDER = ["low", "medium", "high", "unthrottled"]
 
 METRICS = {
-    "written_frames_per_s": ("Throughput", "FPS"),
-    "latency_p50_us": ("p50 latency", "us"),
-    "latency_p95_us": ("p95 latency", "us"),
-    "latency_p99_us": ("p99 latency", "us"),
-    "kernel_drops_observed": ("Kernel drops", "frames"),
-    "cpu_us_per_frame": ("CPU time/frame", "us"),
+    "generator_frames_sent": ("Generator frames sent", "frames"),
+    "generator_achieved_fps": ("Generator throughput", "FPS"),
+    "generator_send_errors": ("Generator send errors", "count"),
+    "generator_enobufs": ("Generator ENOBUFS", "count"),
+    "end_to_end_delivery_fraction": ("End-to-end delivery", "fraction"),
+    "written_frames_per_s": ("Capture throughput", "FPS"),
+    "latency_p50_us": ("p50 latency upper bound", "us"),
+    "latency_p95_us": ("p95 latency upper bound", "us"),
+    "latency_p99_us": ("p99 latency upper bound", "us"),
+    "kernel_drops_observed": ("Observed kernel drops", "frames"),
+    "cpu_us_per_frame": ("CPU time per written frame", "us"),
     "context_switches_total": ("Context switches", "count"),
     "peak_rss_kib": ("Peak RSS", "KiB"),
 }
@@ -40,7 +46,7 @@ CHARTS = [
 
 def read_csv(path):
     if not path.is_file():
-        raise ValueError(f"Missing input file: {path}")
+        raise ValueError(f"Missing file: {path}")
 
     with path.open(newline="") as f:
         return list(csv.DictReader(f))
@@ -48,77 +54,93 @@ def read_csv(path):
 
 def read_json(path):
     if not path.is_file():
-        raise ValueError(f"Missing input file: {path}")
+        raise ValueError(f"Missing file: {path}")
 
     with path.open() as f:
         return json.load(f)
 
 
-def number(value, decimals=2):
-    """Format numbers without misrepresenting missing values."""
+def fmt(value, digits=2):
     if value is None or value == "":
         return "N/A"
 
     try:
-        n = float(value)
+        number = float(value)
     except (TypeError, ValueError):
+        return str(value)
+
+    if not math.isfinite(number):
         return "N/A"
 
-    if not math.isfinite(n):
-        return "N/A"
-
-    return f"{n:,.{decimals}f}"
+    return f"{number:,.{digits}f}"
 
 
-def integer(value):
-    try:
-        return f"{int(value):,}"
-    except (TypeError, ValueError):
-        return "N/A"
-
-
-def md(value):
-    """Escape values inserted into Markdown tables."""
+def escape(value):
     if value is None:
         return "Not available"
 
-    return (
-        str(value)
-        .replace("|", "\\|")
-        .replace("\n", " ")
-        .replace("\r", " ")
-    )
+    return str(value).replace("|", "\\|").replace("\n", " ")
+
+
+def table(headers, rows):
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+
+    for row in rows:
+        lines.append(
+            "| " + " | ".join(escape(v) for v in row) + " |"
+        )
+
+    return "\n".join(lines)
 
 
 def mean(values):
     return sum(values) / len(values)
 
 
-def ordered_loads(runs):
-    available = {r["load"] for r in runs}
+def loads_in_order(runs):
+    loads = {r["load"] for r in runs}
 
     return sorted(
-        available,
-        key=lambda load: (
-            LOAD_ORDER.index(load)
-            if load in LOAD_ORDER
+        loads,
+        key=lambda name: (
+            LOAD_ORDER.index(name)
+            if name in LOAD_ORDER
             else len(LOAD_ORDER),
-            load,
+            name,
         ),
     )
 
 
-def validate_data(runs, summaries, comparisons):
-    if not runs:
-        raise ValueError("runs.csv is empty")
+def validate(runs, summaries, comparisons):
+    if not runs or not summaries or not comparisons:
+        raise ValueError("Benchmark or statistical results are empty")
 
-    if not summaries or not comparisons:
-        raise ValueError("Statistical analysis files are empty")
+    required = {
+        "load", "trial", "implementation",
+        "generator_frames_sent",
+        "generator_achieved_fps",
+        "generator_send_errors",
+        "generator_enobufs",
+        "end_to_end_delivery_fraction",
+        "received", "written",
+        "capture_exit", "generator_exit",
+        "capture_failed",
+    }
 
     seen = set()
     pairs = defaultdict(set)
 
     for run in runs:
+        missing = required - set(run)
+
+        if missing:
+            raise ValueError(
+                f"Missing benchmark columns: {sorted(missing)}"
+            )
+
         key = (
             run["load"],
             int(run["trial"]),
@@ -131,185 +153,157 @@ def validate_data(runs, summaries, comparisons):
         seen.add(key)
 
         if run["implementation"] not in ("mutex", "ring"):
-            raise ValueError(f"Unknown implementation: {key}")
+            raise ValueError(f"Unexpected implementation: {key}")
 
-        if run.get("capture_exit") != "0":
-            raise ValueError(f"Capture failed: {key}")
+        if (
+            run["capture_exit"] != "0"
+            or run["generator_exit"] != "0"
+            or run["capture_failed"].lower() != "false"
+        ):
+            raise ValueError(f"Failed benchmark run: {key}")
 
-        if run.get("generator_exit") != "0":
-            raise ValueError(f"Generator failed: {key}")
+        sent = int(run["generator_frames_sent"])
+        written = int(run["written"])
+        delivery = float(run["end_to_end_delivery_fraction"])
 
-        if run.get("capture_failed", "").lower() != "false":
-            raise ValueError(f"Capture reported failure: {key}")
+        if sent <= 0 or written > sent:
+            raise ValueError(f"Invalid delivery counters: {key}")
+
+        if not math.isclose(
+            delivery, written / sent, abs_tol=1e-6
+        ):
+            raise ValueError(f"Delivery fraction mismatch: {key}")
 
         pairs[(run["load"], int(run["trial"]))].add(
             run["implementation"]
         )
 
-    for key, implementations in pairs.items():
+    for pair, implementations in pairs.items():
         if implementations != {"mutex", "ring"}:
-            raise ValueError(f"Incomplete trial pair: {key}")
-
-    expected_pairs = {
-        (load, metric)
-        for load in ordered_loads(runs)
-        for metric in METRICS
-    }
-
-    actual_pairs = {
-        (row["load"], row["metric"])
-        for row in comparisons
-    }
-
-    if not expected_pairs.issubset(actual_pairs):
-        missing = expected_pairs - actual_pairs
-        raise ValueError(
-            f"Statistical comparisons missing: {sorted(missing)}"
-        )
+            raise ValueError(f"Incomplete trial pair: {pair}")
 
     summary_keys = {
         (r["load"], r["implementation"], r["metric"])
         for r in summaries
     }
 
-    for load, metric in expected_pairs:
-        for impl in ("mutex", "ring"):
-            if (load, impl, metric) not in summary_keys:
+    comparison_keys = {
+        (r["load"], r["metric"])
+        for r in comparisons
+    }
+
+    for load in loads_in_order(runs):
+        for metric in METRICS:
+            if (load, metric) not in comparison_keys:
                 raise ValueError(
-                    f"Missing statistical summary: "
-                    f"{load}/{impl}/{metric}"
+                    f"Missing statistical comparison: {load}/{metric}"
                 )
 
+            for implementation in ("mutex", "ring"):
+                if (load, implementation, metric) not in summary_keys:
+                    raise ValueError(
+                        f"Missing statistical summary: "
+                        f"{load}/{implementation}/{metric}"
+                    )
 
-def make_table(headers, rows):
-    lines = [
-        "| " + " | ".join(headers) + " |",
-        "| " + " | ".join("---" for _ in headers) + " |",
-    ]
+            n = len({
+                int(r["trial"])
+                for r in runs if r["load"] == load
+            })
 
-    for row in rows:
-        lines.append(
-            "| " + " | ".join(md(v) for v in row) + " |"
-        )
+            item = next(
+                r for r in comparisons
+                if r["load"] == load and r["metric"] == metric
+            )
 
-    return "\n".join(lines)
-
-
-def configuration_table(runs, info):
-    def values(field):
-        return sorted({
-            str(run[field])
-            for run in runs
-            if run.get(field) not in ("", None)
-        })
-
-    def display(field):
-        items = values(field)
-        return ", ".join(items) if items else "Not recorded"
-
-    rows = [
-        ("CAN interface", info.get("interface")),
-        ("Generator seed", info.get("generator_seed")),
-        ("Measured duration (s)", display("duration_s")),
-        ("Warm-up duration (s)", display("warmup_s")),
-        ("Cooldown (s)", display("cooldown_s")),
-        ("Trial order", info.get("trial_order")),
-        ("Ordering seed", info.get("order_seed")),
-        ("Capture CPU pin", info.get("capture_cpu")),
-        ("Generator CPU pin", info.get("generator_cpu")),
-        ("Interface reset enabled", info.get("reset_interface")),
-        ("Capture startup delay (s)",
-         info.get("capture_start_delay_s")),
-        ("Post-generator drain delay (s)",
-         info.get("post_generator_drain_delay_s")),
-    ]
-
-    return make_table(
-        ["Setting", "Recorded value"],
-        [(key, value if value is not None else "Not set")
-         for key, value in rows],
-    )
-
-
-def system_table(info):
-    governors = info.get("cpu_governors") or {}
-
-    if governors:
-        governor_text = ", ".join(
-            f"{key}: {value}"
-            for key, value in governors.items()
-        )
-    else:
-        governor_text = "Not exposed"
-
-    rows = [
-        ("Hostname", info.get("hostname")),
-        ("Architecture", info.get("architecture")),
-        ("OS", info.get("operating_system")),
-        ("Kernel", info.get("kernel_version")),
-        ("CPU model", info.get("cpu_model")),
-        ("Logical CPUs", info.get("logical_cpu_count")),
-        ("CPU governors", governor_text),
-        ("Available CPU affinity",
-         info.get("available_cpu_affinity")),
-        ("Python", info.get("python_version")),
-        ("Git commit", info.get("git_commit")),
-        ("Git working tree clean",
-         info.get("git_worktree_clean")),
-        ("Benchmark timestamp (UTC)",
-         info.get("timestamp_utc")),
-    ]
-
-    return make_table(
-        ["Property", "Value"],
-        [(key, value if value is not None else "Not available")
-         for key, value in rows],
-    )
+            if int(item["paired_trials"]) != n:
+                raise ValueError(
+                    f"Statistical trial count mismatch: {load}/{metric}"
+                )
 
 
 def workload_table(runs):
     rows = []
 
-    for load in ordered_loads(runs):
-        subset = [r for r in runs if r["load"] == load]
+    for load in loads_in_order(runs):
+        by_impl = {
+            impl: [
+                r for r in runs
+                if r["load"] == load
+                and r["implementation"] == impl
+            ]
+            for impl in ("mutex", "ring")
+        }
 
-        requested = sorted({
-            str(r["requested_fps"]) for r in subset
-        })
+        def avg(impl, field):
+            return mean([
+                float(r[field])
+                for r in by_impl[impl]
+            ])
 
-        trials = {int(r["trial"]) for r in subset}
+        mutex_fps = avg("mutex", "generator_achieved_fps")
+        ring_fps = avg("ring", "generator_achieved_fps")
 
-        mutex = [r for r in subset
-                 if r["implementation"] == "mutex"]
-
-        ring = [r for r in subset
-                if r["implementation"] == "ring"]
+        difference_pct = (
+            100 * (ring_fps - mutex_fps) / mutex_fps
+            if mutex_fps else float("nan")
+        )
 
         rows.append([
             load,
-            ", ".join(requested),
-            len(trials),
-            number(mean([
-                float(r["received"]) for r in mutex
-            ]), 0),
-            number(mean([
-                float(r["received"]) for r in ring
-            ]), 0),
-            number(mean([
-                float(r["kernel_drops_observed"])
-                for r in mutex
-            ]), 0),
-            number(mean([
-                float(r["kernel_drops_observed"])
-                for r in ring
-            ]), 0),
+            len(by_impl["mutex"]),
+            fmt(avg("mutex", "generator_frames_sent"), 0),
+            fmt(avg("ring", "generator_frames_sent"), 0),
+            fmt(mutex_fps),
+            fmt(ring_fps),
+            fmt(difference_pct) + "%",
         ])
 
-    return make_table(
+    return table(
         [
-            "Load", "Requested FPS", "Trial pairs",
-            "Mutex received", "Ring received",
-            "Mutex kernel drops", "Ring kernel drops",
+            "Load", "Pairs", "Mutex sent", "Ring sent",
+            "Mutex generator FPS", "Ring generator FPS",
+            "Generator FPS difference",
+        ],
+        rows,
+    )
+
+
+def delivery_table(runs):
+    rows = []
+
+    for load in loads_in_order(runs):
+        rows_for_load = [
+            r for r in runs if r["load"] == load
+        ]
+
+        for impl in ("mutex", "ring"):
+            subset = [
+                r for r in rows_for_load
+                if r["implementation"] == impl
+            ]
+
+            def avg(field):
+                return mean([
+                    float(r[field]) for r in subset
+                ])
+
+            rows.append([
+                load,
+                impl,
+                fmt(avg("generator_frames_sent"), 0),
+                fmt(avg("written"), 0),
+                fmt(100 * avg("end_to_end_delivery_fraction")) + "%",
+                fmt(avg("generator_send_errors"), 0),
+                fmt(avg("generator_enobufs"), 0),
+                fmt(avg("kernel_drops_observed"), 0),
+            ])
+
+    return table(
+        [
+            "Load", "Implementation", "Sent", "Written",
+            "Mean delivery", "Send errors",
+            "ENOBUFS", "Observed kernel drops",
         ],
         rows,
     )
@@ -329,33 +323,34 @@ def performance_tables(comparisons, loads):
         for metric, (label, unit) in METRICS.items():
             item = lookup[(load, metric)]
 
+            percent = (
+                fmt(item["percent_difference"]) + "%"
+                if math.isfinite(float(item["percent_difference"]))
+                else "N/A"
+            )
+
             rows.append([
                 f"{label} ({unit})",
-                number(item["mutex_mean"]),
-                number(item["ring_mean"]),
-                number(item["mean_difference"]),
-                number(item["percent_difference"]) + "%",
-                number(item["permutation_p_value"], 4),
+                fmt(item["mutex_mean"]),
+                fmt(item["ring_mean"]),
+                fmt(item["mean_difference"]),
+                percent,
+                fmt(item["permutation_p_value"], 4),
             ])
 
-        sections.append(f"### {load.capitalize()} load\n")
         sections.append(
-            make_table(
+            f"### {load.capitalize()} load\n\n"
+            + table(
                 [
                     "Metric", "Mutex mean", "Ring mean",
-                    "Ring - mutex", "Difference (%)",
+                    "Ring - mutex", "Difference",
                     "Paired p-value",
                 ],
                 rows,
             )
         )
-        sections.append(
-            "\nA negative difference means the ring buffer "
-            "has a lower measured value. Whether that is "
-            "desirable depends on the metric.\n"
-        )
 
-    return "\n".join(sections)
+    return "\n\n".join(sections)
 
 
 def confidence_table(comparisons, loads):
@@ -373,66 +368,123 @@ def confidence_table(comparisons, loads):
             rows.append([
                 load,
                 f"{label} ({unit})",
-                integer(item["paired_trials"]),
-                number(item["ci95_diff_low"]),
-                number(item["ci95_diff_high"]),
-                number(item["permutation_p_value"], 4),
+                item["paired_trials"],
+                fmt(item["ci95_diff_low"]),
+                fmt(item["ci95_diff_high"]),
+                fmt(item["permutation_p_value"], 4),
             ])
 
-    return make_table(
+    return table(
         [
             "Load", "Metric", "Pairs",
-            "95% CI: diff low", "95% CI: diff high",
-            "Paired p-value",
+            "95% CI lower", "95% CI upper", "p-value",
         ],
         rows,
     )
 
 
-def findings(comparisons, runs):
-    lookup = {
-        (r["load"], r["metric"]): r
-        for r in comparisons
-    }
+def fairness_findings(runs):
+    findings = []
 
-    result = []
+    for load in loads_in_order(runs):
+        per_trial = defaultdict(dict)
 
-    for load in ordered_loads(runs):
-        p99 = lookup[(load, "latency_p99_us")]
-        cpu = lookup[(load, "cpu_us_per_frame")]
-        throughput = lookup[(load, "written_frames_per_s")]
+        for run in runs:
+            if run["load"] == load:
+                per_trial[int(run["trial"])][
+                    run["implementation"]
+                ] = float(run["generator_achieved_fps"])
 
-        result.append(
-            f"**{load.capitalize()} load:** "
-            f"The ring buffer's mean p99 histogram upper "
-            f"bound was {number(p99['ring_mean'])} us versus "
-            f"{number(p99['mutex_mean'])} us for mutex. "
-            f"Mean CPU time per written frame was "
-            f"{number(cpu['ring_mean'])} us for ring versus "
-            f"{number(cpu['mutex_mean'])} us for mutex. "
-            f"Mean written throughput was "
-            f"{number(throughput['ring_mean'])} FPS "
-            f"versus {number(throughput['mutex_mean'])} FPS."
+        deviations = []
+
+        for trial, values in sorted(per_trial.items()):
+            mutex = values["mutex"]
+            ring = values["ring"]
+
+            if mutex <= 0:
+                continue
+
+            deviations.append(
+                100 * (ring - mutex) / mutex
+            )
+
+        max_deviation = max(
+            (abs(x) for x in deviations),
+            default=float("nan"),
         )
 
-    return "\n\n".join(result)
+        if max_deviation > 5:
+            assessment = (
+                "Material achieved-load mismatch detected. "
+                "Throughput and loss differences may be "
+                "confounded by generator scheduling."
+            )
+        else:
+            assessment = (
+                "Achieved generator rates were within "
+                "5% for the paired trials. This does not "
+                "guarantee equivalent instantaneous traffic."
+            )
+
+        findings.append(
+            f"**{load.capitalize()}:** Maximum absolute "
+            f"paired generator-rate deviation: "
+            f"{fmt(max_deviation)}%. {assessment}"
+        )
+
+    return "\n\n".join(findings)
+
+
+def system_table(info):
+    governors = info.get("cpu_governors") or {}
+
+    rows = [
+        ("Timestamp UTC", info.get("timestamp_utc")),
+        ("Hostname", info.get("hostname")),
+        ("Architecture", info.get("architecture")),
+        ("Kernel", info.get("kernel_version")),
+        ("CPU model", info.get("cpu_model")),
+        ("Logical CPUs", info.get("logical_cpu_count")),
+        ("CPU governors", governors or "Not exposed"),
+        ("Python version", info.get("python_version")),
+        ("Git commit", info.get("git_commit")),
+        ("Clean Git worktree", info.get("git_worktree_clean")),
+        ("CAN interface", info.get("interface")),
+        ("Generator seed", info.get("generator_seed")),
+        ("Measurement duration (s)", info.get("duration_s")),
+        ("Warm-up (s)", info.get("warmup_s")),
+        ("Cooldown (s)", info.get("cooldown_s")),
+        ("Trial ordering", info.get("trial_order")),
+        ("Capture CPU pin", info.get("capture_cpu")),
+        ("Generator CPU pin", info.get("generator_cpu")),
+        ("Interface reset", info.get("reset_interface")),
+        ("Minimum free disk (MiB)", info.get("min_free_mib")),
+        ("Maximum temporary log (MiB)", info.get("max_log_mib")),
+    ]
+
+    return table(
+        ["Property", "Recorded value"],
+        [
+            (name, value if value is not None else "Not set")
+            for name, value in rows
+        ],
+    )
 
 
 def chart_sections(chart_dir):
-    parts = []
+    sections = []
 
-    for filename, title in CHARTS:
+    for filename, label in CHARTS:
         path = chart_dir / filename
 
-        if not path.is_file():
+        if not path.is_file() or path.stat().st_size == 0:
             raise ValueError(f"Missing chart: {path}")
 
-        parts.append(
-            f"### {title}\n\n"
-            f"![{title}](charts/{filename})"
+        sections.append(
+            f"### {label}\n\n![{label}](charts/{filename})"
         )
 
-    return "\n\n".join(parts)
+    return "\n\n".join(sections)
 
 
 def generate_report(results_dir):
@@ -443,11 +495,11 @@ def generate_report(results_dir):
     )
     info = read_json(results_dir / "system_info.json")
 
-    validate_data(runs, summaries, comparisons)
+    validate(runs, summaries, comparisons)
 
-    loads = ordered_loads(runs)
+    loads = loads_in_order(runs)
 
-    pair_counts = {
+    trial_counts = {
         load: len({
             int(r["trial"])
             for r in runs if r["load"] == load
@@ -457,178 +509,185 @@ def generate_report(results_dir):
 
     sections = []
 
-    def add(content):
-        sections.append(content)
+    def add(value):
+        sections.append(value)
 
-    add("# CANBench — Linux CAN Benchmark Report")
+    add("# CANBench — Linux CAN Performance Report")
 
     add(
-        f"*Report generated: "
-        f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}*"
+        "*Generated: "
+        + datetime.now(timezone.utc).strftime(
+            "%Y-%m-%d %H:%M UTC"
+        )
+        + "*"
     )
 
     add("## 1. Executive Summary")
 
     add(
-        "CANBench compares two Linux SocketCAN capture "
-        "implementations: a mutex/condition-variable queue "
-        "and a lock-free single-producer/single-consumer "
-        "ring buffer. Both write received CAN frames "
-        "to a binary log."
+        "CANBench compares a mutex/condition-variable "
+        "queue against a lock-free single-producer/"
+        "single-consumer ring buffer for Linux SocketCAN "
+        "capture and binary logging."
     )
 
-    add(findings(comparisons, runs))
+    add(
+        "This experiment measures completed writes, "
+        "capture latency, CPU consumption, context "
+        "switches, memory, and observed kernel drops. "
+        "It also records the actual generator workload "
+        "and end-to-end delivery fraction."
+    )
 
-    if any(n < 5 for n in pair_counts.values()):
+    if any(n < 5 for n in trial_counts.values()):
         add(
-            "**Preliminary results:** Some load levels have "
-            "fewer than five paired trials. Confidence "
-            "intervals and significance tests should be "
-            "treated as exploratory."
+            "**Preliminary dataset:** Some configurations "
+            "contain fewer than five paired trials. "
+            "Statistical intervals should be interpreted "
+            "as exploratory."
         )
 
-    add("## 2. Experimental Methodology")
-
-    add(
-        "The harness uses a seeded synthetic CAN traffic "
-        "generator and runs both capture implementations "
-        "separately on the configured SocketCAN interface. "
-        "Each implementation receives a new generator run "
-        "with the same seed and requested load."
-    )
-
-    add(
-        "Warm-up traffic is generated before measured "
-        "capture begins. The generator controls the "
-        "measurement traffic duration. After generation, "
-        "the harness allows a short drain interval and "
-        "signals the capture process to shut down cleanly."
-    )
-
-    add(
-        "The harness uses the recorded execution-order "
-        "policy and cooldown interval to reduce systematic "
-        "run-order effects. Repeated runs remain subject "
-        "to OS and virtual-machine scheduling noise."
-    )
-
-    add(configuration_table(runs, info))
-
-    add("### Workloads and delivered frames")
-
-    add(workload_table(runs))
-
-    add(
-        "Requested FPS describes the configured generator "
-        "rate. Received frame counts and observed kernel "
-        "drops come from the capture instrumentation. "
-        "The current dataset does not independently "
-        "measure every frame offered by the generator."
-    )
-
-    add("## 3. Test System")
-
+    add("## 2. System and Experimental Configuration")
     add(system_table(info))
 
     if not info.get("git_worktree_clean", False):
         add(
-            "**Reproducibility note:** The working tree "
-            "was not clean when benchmark metadata was "
-            "recorded. The Git commit identifies the "
-            "base revision, but does not capture all "
-            "uncommitted modifications."
+            "**Reproducibility warning:** The Git worktree "
+            "was not clean when metadata was recorded. "
+            "The commit hash alone cannot reproduce "
+            "uncommitted source changes."
         )
 
-    add("## 4. Performance Results")
+    add("## 3. Benchmark Methodology")
 
     add(
-        "All values in the following tables are averages "
-        "across the recorded trials. Difference is defined "
-        "as ring buffer minus mutex."
+        "A seeded traffic generator sends CAN frames "
+        "through the configured SocketCAN interface. "
+        "Each capture implementation is tested in a "
+        "separate run, with implementation order "
+        "alternated or randomized according to the "
+        "recorded configuration."
+    )
+
+    add(
+        "Warm-up traffic precedes measurement. The "
+        "generator then sends traffic for a configured "
+        "duration. The harness allows capture draining, "
+        "signals graceful shutdown, validates frame "
+        "counters, and collects Phase 5 instrumentation."
+    )
+
+    add(
+        "The generator summary supplies successful "
+        "send counts, achieved FPS, send errors, and "
+        "ENOBUFS events. End-to-end delivery is calculated "
+        "as frames written divided by frames successfully "
+        "sent, assuming no external or stale traffic."
+    )
+
+    add("## 4. Workload Fairness")
+
+    add("### Actual transmitted traffic")
+    add(workload_table(runs))
+
+    add("### Paired workload assessment")
+    add(fairness_findings(runs))
+
+    add(
+        "The 5% threshold above is a descriptive "
+        "screening criterion, not a statistical test "
+        "or proof of causal comparability. Generator "
+        "content is seeded, but actual rates and timing "
+        "depend on OS scheduling and contention."
+    )
+
+    add("## 5. End-to-End Delivery and Loss")
+    add(delivery_table(runs))
+
+    add(
+        "Generator send errors are distinct from "
+        "capture-side kernel socket overflow reports. "
+        "The observed kernel drop counter may not "
+        "account for every lost frame. Delivery "
+        "fractions describe the successful-send-to-log "
+        "path under the tested conditions."
+    )
+
+    add("## 6. Performance Results")
+
+    add(
+        "The tables report per-run metric means "
+        "across paired trials. Differences are "
+        "defined as ring minus mutex."
     )
 
     add(performance_tables(comparisons, loads))
 
-    add("## 5. Statistical Analysis")
+    add("## 7. Statistical Analysis")
 
     add(
-        "Trial comparisons are paired by load level and "
-        "trial number. The analysis reports sample means, "
-        "sample standard deviations, min/max values, "
-        "percentile-bootstrap 95% confidence intervals, "
-        "and two-sided paired sign-flip permutation tests."
+        "Runs are paired by load and trial number. "
+        "The statistical analysis calculates sample "
+        "means, standard deviations, observed min/max, "
+        "bootstrap 95% confidence intervals, and "
+        "two-sided paired sign-flip permutation tests."
     )
 
     add(confidence_table(comparisons, loads))
 
     add(
-        "The confidence intervals above describe the "
-        "estimated difference in trial means under "
-        "bootstrap resampling. With small sample sizes, "
-        "these intervals can be unstable. P-values are "
-        "unadjusted for comparisons across multiple "
-        "metrics and load levels."
+        "Confidence intervals refer to paired mean "
+        "differences. P-values are unadjusted for "
+        "multiple comparisons, and small or "
+        "statistically detectable effects are not "
+        "necessarily practically important."
     )
 
-    add(
-        "Statistical significance should not be inferred "
-        "from a large percentage difference alone. "
-        "Experimental assumptions, noise, and repeated "
-        "measurements also matter."
-    )
-
-    add("## 6. Performance Charts")
-
+    add("## 8. Benchmark Charts")
     add(chart_sections(results_dir / "charts"))
 
-    add("## 7. Limitations")
+    add("## 9. Limitations")
 
     add(
-        "- **Virtual CAN:** `vcan` measures a Linux virtual "
-        "CAN path rather than physical CAN-controller "
-        "behavior or real bus arbitration.\n"
-        "- **Single environment:** Results reflect the "
-        "recorded VM, kernel, and resource configuration.\n"
-        "- **Scheduling noise:** Host and guest workloads, "
-        "CPU scheduling, and resource contention can "
-        "affect timing.\n"
-        "- **Requested versus achieved load:** A fixed "
-        "seed reproduces intended traffic content, not "
-        "necessarily precise arrival timing.\n"
-        "- **Throughput denominator:** The capture summary "
-        "uses elapsed capture time including drain, rather "
-        "than only the generator's active traffic duration.\n"
-        "- **Latency precision:** Reported p50/p95/p99 "
-        "values are histogram upper bounds, not exact "
-        "sample percentiles.\n"
-        "- **Kernel drops:** The counter reports observed "
-        "socket-overflow notifications and may not equal "
-        "all traffic lost along the complete path.\n"
-        "- **CPU cost:** CPU time per frame and context "
-        "switches can expose a latency-versus-resource "
-        "tradeoff between implementations.\n"
-        "- **Memory:** Peak RSS can reflect process/runtime "
-        "effects and should be compared across multiple "
-        "runs before drawing conclusions.\n"
-        "- **Statistical power:** Small trial counts limit "
-        "the strength of conclusions."
+        "- **Virtual CAN:** Results are for Linux `vcan`, "
+        "not physical CAN arbitration or transceivers.\n"
+        "- **Workload comparability:** Separate generator "
+        "runs may achieve different transmitted rates.\n"
+        "- **Host and VM interference:** Scheduling, "
+        "CPU frequency, and concurrent processes may "
+        "change timing and throughput.\n"
+        "- **CPU measurement:** CPU time per written frame "
+        "depends on throughput and the run's elapsed "
+        "measurement window.\n"
+        "- **Latency:** p50, p95, and p99 values are "
+        "histogram upper bounds, not exact percentiles.\n"
+        "- **Kernel drops:** Observed socket drops do not "
+        "necessarily represent all loss mechanisms.\n"
+        "- **Memory:** Peak RSS may reflect baseline "
+        "process memory and operating-system accounting.\n"
+        "- **Statistics:** Paired tests rely on the "
+        "experimental design; multiple metrics are "
+        "tested without correction.\n"
+        "- **Single environment:** Results do not "
+        "establish universal performance superiority."
     )
 
-    add("## 8. Conclusion")
+    add("## 10. Conclusion")
 
     add(
-        "The results characterize the observed behavior "
-        "of the mutex and lock-free ring-buffer approaches "
-        "under the tested workloads. They establish "
-        "measured tradeoffs within this experimental setup, "
-        "not universal performance superiority on physical "
-        "CAN hardware."
+        "The measured data characterize how each "
+        "implementation behaves under the tested "
+        "workloads. Any throughput advantage must "
+        "be interpreted alongside actual offered "
+        "load, end-to-end delivery, latency, and "
+        "CPU usage."
     )
 
     add(
-        "More repeated trials and careful verification "
-        "of actual offered load are required before making "
-        "stronger comparative claims."
+        "The results support workload-specific "
+        "performance comparisons, not a blanket "
+        "claim that lock-free queues are faster "
+        "than mutex-based queues."
     )
 
     output = results_dir / "report.md"
@@ -638,12 +697,12 @@ def generate_report(results_dir):
         encoding="utf-8",
     )
 
-    return output, loads, pair_counts
+    return output, loads, trial_counts
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate a CANBench Markdown report"
+        description="Generate CANBench benchmark Markdown report"
     )
 
     parser.add_argument(
@@ -654,7 +713,7 @@ def main():
 
     args = parser.parse_args()
 
-    output, loads, pairs = generate_report(
+    output, loads, counts = generate_report(
         args.results.resolve()
     )
 
@@ -662,10 +721,10 @@ def main():
     print(f"Loads included: {', '.join(loads)}")
 
     for load in loads:
-        print(f"  {load}: {pairs[load]} paired trials")
+        print(f"  {load}: {counts[load]} paired trials")
 
     print(f"\nGenerated: {output}")
-    print("Embedded charts: 8")
+    print(f"Embedded charts: {len(CHARTS)}")
     print("Report generation complete.")
 
 
@@ -679,5 +738,5 @@ if __name__ == "__main__":
         TypeError,
         json.JSONDecodeError,
     ) as exc:
-        print(f"ERROR: {exc}")
+        print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1)
