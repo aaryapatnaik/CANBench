@@ -26,4 +26,4 @@ benchmark_old.py
 
 summary_*.json
 !summary_mutex.json
-!summary_ring.json
+!summary_ring.jsonresults/controlled/
