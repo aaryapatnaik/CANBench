@@ -1,6 +1,6 @@
 
 #!/usr/bin/env python3
-"""CANBench Phase 6: reproducible and disk-safe benchmark harness."""
+"""CANBench: reproducible, disk-safe benchmark harness."""
 
 import argparse
 import csv
@@ -8,16 +8,18 @@ import json
 import os
 import platform
 import random
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
-
 from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+MIB = 1024 * 1024
+SEED = 12345
 
 PROGRAMS = {
     "mutex": ROOT / "capture_mutex",
@@ -25,7 +27,6 @@ PROGRAMS = {
 }
 
 GENERATOR = ROOT / "traffic_gen"
-SEED = 12345
 
 LOADS = {
     "low": 100,
@@ -34,8 +35,6 @@ LOADS = {
     "unthrottled": None,
 }
 
-MIB = 1024 * 1024
-
 FIELDS = [
     "implementation", "load", "trial", "run_order",
     "requested_fps", "duration_s", "seed",
@@ -43,6 +42,11 @@ FIELDS = [
     "capture_cpu", "generator_cpu",
     "capture_exit", "generator_exit",
     "log_bytes", "run_directory",
+    "generator_frames_sent",
+    "generator_achieved_fps",
+    "generator_send_errors",
+    "generator_enobufs",
+    "end_to_end_delivery_fraction",
     "elapsed_s", "capture_failed",
     "received", "queued", "written",
     "kernel_drops_observed", "queue_full_drops",
@@ -89,8 +93,8 @@ def read_text(path):
 
 
 def system_information(args):
-    cpuinfo = read_text("/proc/cpuinfo")
     cpu_model = None
+    cpuinfo = read_text("/proc/cpuinfo")
 
     if cpuinfo:
         for line in cpuinfo.splitlines():
@@ -146,6 +150,7 @@ def system_information(args):
         "capture_start_delay_s": 0.5,
         "post_generator_drain_delay_s": 0.3,
         "generator_quiet": True,
+        "generator_summary_recorded": True,
         "keep_logs": args.keep_logs,
         "min_free_mib": args.min_free_mib,
         "max_log_mib": args.max_log_mib,
@@ -168,7 +173,7 @@ def stop_process(proc, timeout=20):
         proc.kill()
         proc.wait()
         raise RuntimeError(
-            f"Process did not stop cleanly: {proc.args}"
+            f"Process failed to stop: {proc.args}"
         )
 
 
@@ -205,17 +210,74 @@ def generator_command(load, seconds, cpu=None):
     return with_cpu_affinity(cmd, cpu)
 
 
+def parse_generator_summary(path):
+    """Extract actual sent-frame totals from the --quiet output."""
+
+    if not path.is_file():
+        raise RuntimeError(
+            f"Missing generator output: {path}"
+        )
+
+    output = path.read_text(encoding="utf-8")
+
+    # Only parse the final TOTAL section, not per-ID lines.
+    match = re.search(
+        r"(?m)^\s*TOTAL:\s*$",
+        output,
+    )
+
+    if not match:
+        raise RuntimeError(
+            f"Generator TOTAL summary missing: {path}"
+        )
+
+    total_section = output[match.end():]
+
+    patterns = {
+        "generator_frames_sent":
+            r"(?m)^\s*Frames sent:\s*(\d+)\s*$",
+        "generator_achieved_fps":
+            r"(?m)^\s*Throughput:\s*([\d.]+)\s+fps\s*$",
+        "generator_send_errors":
+            r"(?m)^\s*Send errors:\s*(\d+)\s*$",
+        "generator_enobufs":
+            r"(?m)^\s*ENOBUFS:\s*(\d+)\s*$",
+    }
+
+    results = {}
+
+    for name, pattern in patterns.items():
+        found = re.search(pattern, total_section)
+
+        if not found:
+            raise RuntimeError(
+                f"Generator summary missing {name}: {path}"
+            )
+
+        if name == "generator_achieved_fps":
+            results[name] = float(found.group(1))
+        else:
+            results[name] = int(found.group(1))
+
+    if results["generator_frames_sent"] <= 0:
+        raise RuntimeError(
+            "Generator transmitted zero frames"
+        )
+
+    return results
+
+
 def available_disk_mib(path):
     return shutil.disk_usage(path).free / MIB
 
 
 def check_disk_space(path, minimum_mib):
-    free_mib = available_disk_mib(path)
+    free = available_disk_mib(path)
 
-    if free_mib < minimum_mib:
+    if free < minimum_mib:
         raise RuntimeError(
-            f"Insufficient disk space: {free_mib:.1f} MiB "
-            f"free, minimum required {minimum_mib} MiB"
+            f"Insufficient disk: {free:.1f} MiB free, "
+            f"minimum {minimum_mib} MiB"
         )
 
 
@@ -228,8 +290,6 @@ def monitor_generator(
     min_free_mib,
     max_log_mib,
 ):
-    """Wait for traffic while enforcing disk safety limits."""
-
     deadline = time.monotonic() + seconds + 30
 
     while generator.poll() is None:
@@ -245,16 +305,23 @@ def monitor_generator(
 
             if size_mib > max_log_mib:
                 raise RuntimeError(
-                    f"Temporary capture log exceeded "
-                    f"{max_log_mib} MiB"
+                    f"Capture log exceeded {max_log_mib} MiB"
                 )
 
         if time.monotonic() > deadline:
             raise RuntimeError(
-                "Traffic generator exceeded its timeout"
+                "Traffic generator exceeded timeout"
             )
 
         time.sleep(0.1)
+
+    check_disk_space(results_root, min_free_mib)
+
+    if log_path.is_file():
+        if log_path.stat().st_size / MIB > max_log_mib:
+            raise RuntimeError(
+                f"Capture log exceeded {max_log_mib} MiB"
+            )
 
     return generator.returncode
 
@@ -282,16 +349,16 @@ def perform_warmup(args, load, run_dir):
         load, args.warmup, args.generator_cpu
     )
 
-    warmup_error = run_dir / "warmup.stderr.txt"
+    output_path = run_dir / "warmup.stdout.txt"
     proc = None
 
     try:
-        with warmup_error.open("w") as error_file:
+        with output_path.open("w") as output:
             proc = subprocess.Popen(
                 cmd,
                 cwd=ROOT,
-                stdout=subprocess.DEVNULL,
-                stderr=error_file,
+                stdout=output,
+                stderr=subprocess.STDOUT,
             )
 
             exit_code = proc.wait(
@@ -300,16 +367,17 @@ def perform_warmup(args, load, run_dir):
 
         if exit_code != 0:
             raise RuntimeError(
-                f"Warm-up generator failed: {warmup_error}"
+                f"Warm-up generator failed: {output_path}"
             )
-
     finally:
         cleanup_process(proc)
 
 
 def load_summary(path, implementation, interface):
     if not path.is_file():
-        raise RuntimeError(f"Missing summary JSON: {path}")
+        raise RuntimeError(
+            f"Missing capture summary: {path}"
+        )
 
     with path.open() as f:
         data = json.load(f)
@@ -340,15 +408,21 @@ def load_summary(path, implementation, interface):
     queue_drops = frames["queue_full_drops"]
 
     if received != queued + queue_drops:
-        raise RuntimeError("Inconsistent received/queued counters")
+        raise RuntimeError(
+            "Received/queued counters inconsistent"
+        )
 
     if queued != written:
-        raise RuntimeError("Capture queue did not fully drain")
+        raise RuntimeError(
+            "Capture queue did not fully drain"
+        )
 
     latency = data["latency"]
 
     if latency["samples"] != written:
-        raise RuntimeError("Latency sample count mismatch")
+        raise RuntimeError(
+            "Latency sample count mismatch"
+        )
 
     cpu = data["cpu"]
     switches = data["context_switches"]
@@ -386,7 +460,8 @@ def load_summary(path, implementation, interface):
         "cpu_user_s": cpu["user_s"],
         "cpu_system_s": cpu["system_s"],
         "cpu_total_s": cpu["total_s"],
-        "cpu_us_per_frame": cpu["us_per_written_frame"],
+        "cpu_us_per_frame":
+            cpu["us_per_written_frame"],
         "cpu_average_one_core_pct":
             cpu["average_one_core_pct"],
         "context_switches_voluntary":
@@ -403,8 +478,10 @@ def load_summary(path, implementation, interface):
         "bus_estimated_load_pct":
             bus["estimated_load_pct"],
         "bus_error_frames": bus["error_frames"],
-        "bus_untracked_frames": bus["untracked_frames"],
-        "bus_wire_load_measured": bus["wire_load_measured"],
+        "bus_untracked_frames":
+            bus["untracked_frames"],
+        "bus_wire_load_measured":
+            bus["wire_load_measured"],
         "dead_node_count": len(nodes),
         "dead_node_silence_events": sum(
             n["silence_events"] for n in nodes
@@ -416,8 +493,6 @@ def load_summary(path, implementation, interface):
 
 
 def run_trial(name, binary, load, trial, run_order, args):
-    """Execute a benchmark with temporary-log cleanup."""
-
     run_dir = (
         args.results
         / load
@@ -430,7 +505,7 @@ def run_trial(name, binary, load, trial, run_order, args):
     log_path = run_dir / "capture.bin"
     summary_path = run_dir / "summary.json"
     capture_output = run_dir / "capture.stdout.txt"
-    generator_error = run_dir / "generator.stderr.txt"
+    generator_output = run_dir / "generator.stdout.txt"
 
     metric_files = [
         run_dir / "latency.csv",
@@ -441,7 +516,12 @@ def run_trial(name, binary, load, trial, run_order, args):
         run_dir / "dead_nodes.csv",
     ]
 
-    for path in [log_path, summary_path, *metric_files]:
+    for path in [
+        log_path,
+        summary_path,
+        generator_output,
+        *metric_files,
+    ]:
         path.unlink(missing_ok=True)
 
     check_disk_space(args.results, args.min_free_mib)
@@ -477,7 +557,7 @@ def run_trial(name, binary, load, trial, run_order, args):
 
     try:
         with capture_output.open("w") as cap_out, \
-             generator_error.open("w") as gen_err:
+             generator_output.open("w") as gen_out:
 
             capture = subprocess.Popen(
                 capture_cmd,
@@ -497,8 +577,8 @@ def run_trial(name, binary, load, trial, run_order, args):
             generator = subprocess.Popen(
                 gen_cmd,
                 cwd=ROOT,
-                stdout=subprocess.DEVNULL,
-                stderr=gen_err,
+                stdout=gen_out,
+                stderr=subprocess.STDOUT,
             )
 
             gen_exit = monitor_generator(
@@ -513,7 +593,7 @@ def run_trial(name, binary, load, trial, run_order, args):
 
             if gen_exit != 0:
                 raise RuntimeError(
-                    f"Generator failed: {generator_error}"
+                    f"Generator failed: {generator_output}"
                 )
 
             if capture.poll() is not None:
@@ -523,19 +603,30 @@ def run_trial(name, binary, load, trial, run_order, args):
 
             time.sleep(0.3)
 
-            cap_exit = stop_process(capture, timeout=20)
+            cap_exit = stop_process(
+                capture,
+                timeout=20,
+            )
 
             if cap_exit != 0:
                 raise RuntimeError(
                     f"Capture failed: {capture_output}"
                 )
 
+        generator_metrics = parse_generator_summary(
+            generator_output
+        )
+
         metrics = load_summary(
-            summary_path, name, args.interface
+            summary_path,
+            name,
+            args.interface,
         )
 
         if not log_path.is_file():
-            raise RuntimeError("Missing binary capture log")
+            raise RuntimeError(
+                "Missing binary capture log"
+            )
 
         log_bytes = log_path.stat().st_size
 
@@ -545,9 +636,29 @@ def run_trial(name, binary, load, trial, run_order, args):
             )
 
         if metrics["written"] == 0:
-            raise RuntimeError("No frames captured")
+            raise RuntimeError(
+                "No frames captured"
+            )
 
-        return {
+        frames_sent = generator_metrics[
+            "generator_frames_sent"
+        ]
+
+        # End-to-end fraction uses actual sent frames.
+        # Values outside [0, 1] indicate measurement
+        # contamination or counter disagreement.
+        delivery_fraction = (
+            metrics["written"] / frames_sent
+        )
+
+        if delivery_fraction > 1:
+            raise RuntimeError(
+                "Captured more frames than generator sent; "
+                "check for external vcan traffic or stale "
+                "capture processes"
+            )
+
+        record = {
             "implementation": name,
             "load": load,
             "trial": trial,
@@ -567,15 +678,19 @@ def run_trial(name, binary, load, trial, run_order, args):
             "generator_exit": gen_exit,
             "log_bytes": log_bytes,
             "run_directory": str(run_dir),
+            **generator_metrics,
+            "end_to_end_delivery_fraction":
+                delivery_fraction,
             **metrics,
         }
 
+        return record
+
     finally:
-        # Stop the generator first, then the capture.
         cleanup_process(generator)
         cleanup_process(capture)
 
-        # Delete temporary binary logs, even on failure.
+        # Preserve the disk-safety behavior.
         if not args.keep_logs:
             log_path.unlink(missing_ok=True)
 
@@ -592,13 +707,19 @@ def validate_configuration(args, parser):
         parser.error("seconds and trials must be positive")
 
     if args.warmup < 0 or args.cooldown < 0:
-        parser.error("warmup/cooldown cannot be negative")
+        parser.error(
+            "warmup/cooldown cannot be negative"
+        )
 
     if args.min_free_mib < 1 or args.max_log_mib < 1:
-        parser.error("Disk safety limits must be positive")
+        parser.error(
+            "Disk safety limits must be positive"
+        )
 
     if len(args.loads) != len(set(args.loads)):
-        parser.error("Duplicate load levels are not allowed")
+        parser.error(
+            "Duplicate load levels are not allowed"
+        )
 
     pinned = [
         cpu for cpu in
@@ -608,7 +729,9 @@ def validate_configuration(args, parser):
 
     if pinned:
         if shutil.which("taskset") is None:
-            parser.error("CPU pinning requires taskset")
+            parser.error(
+                "CPU pinning requires taskset"
+            )
 
         if hasattr(os, "sched_getaffinity"):
             available = os.sched_getaffinity(0)
@@ -623,11 +746,12 @@ def validate_configuration(args, parser):
     if args.reset_interface:
         if os.geteuid() != 0:
             parser.error(
-                "--reset-interface requires root privileges"
+                "--reset-interface requires root"
             )
+
         if not args.interface.startswith("vcan"):
             parser.error(
-                "Automatic reset restricted to vcan interfaces"
+                "Automatic reset restricted to vcan"
             )
 
     result = subprocess.run(
@@ -645,7 +769,7 @@ def validate_configuration(args, parser):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Reproducible disk-safe CANBench harness"
+        description="Reproducible CANBench benchmark harness"
     )
 
     parser.add_argument("--interface", default="vcan0")
@@ -674,24 +798,32 @@ def main():
         default="alternating",
     )
 
-    parser.add_argument("--order-seed", type=int, default=67890)
-    parser.add_argument("--capture-cpu", type=int, default=None)
-    parser.add_argument("--generator-cpu", type=int, default=None)
-    parser.add_argument("--reset-interface", action="store_true")
-    parser.add_argument("--keep-logs", action="store_true")
+    parser.add_argument(
+        "--order-seed", type=int, default=67890
+    )
+    parser.add_argument(
+        "--capture-cpu", type=int, default=None
+    )
+    parser.add_argument(
+        "--generator-cpu", type=int, default=None
+    )
+    parser.add_argument(
+        "--reset-interface", action="store_true"
+    )
+    parser.add_argument(
+        "--keep-logs", action="store_true"
+    )
 
     parser.add_argument(
         "--min-free-mib",
         type=int,
         default=1024,
-        help="Abort when available disk space falls below this",
     )
 
     parser.add_argument(
         "--max-log-mib",
         type=int,
         default=512,
-        help="Maximum temporary binary log size per run",
     )
 
     args = parser.parse_args()
@@ -701,7 +833,9 @@ def main():
     args.results = args.results.resolve()
     args.results.mkdir(parents=True, exist_ok=True)
 
-    check_disk_space(args.results, args.min_free_mib)
+    check_disk_space(
+        args.results, args.min_free_mib
+    )
 
     metadata = system_information(args)
 
@@ -724,7 +858,9 @@ def main():
     print(f"Git commit: {metadata['git_commit']}\n")
 
     with csv_path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=FIELDS)
+        writer = csv.DictWriter(
+            f, fieldnames=FIELDS
+        )
         writer.writeheader()
 
         for load in args.loads:
@@ -748,16 +884,21 @@ def main():
                     )
 
                     record = run_trial(
-                        name, binary, load, trial, index, args
+                        name, binary, load,
+                        trial, index, args
                     )
 
                     writer.writerow(record)
                     f.flush()
 
                     print(
-                        f"  Written: {record['written']:,} | "
-                        f"FPS: {record['written_frames_per_s']:,.1f} | "
-                        f"p99 < {record['latency_p99_us']} us | "
+                        f"  Sent: "
+                        f"{record['generator_frames_sent']:,} | "
+                        f"Written: {record['written']:,} | "
+                        f"Delivery: "
+                        f"{record['end_to_end_delivery_fraction']:.2%} | "
+                        f"Capture FPS: "
+                        f"{record['written_frames_per_s']:,.1f} | "
                         f"Kernel drops: "
                         f"{record['kernel_drops_observed']:,}",
                         flush=True,
@@ -768,7 +909,9 @@ def main():
 
     print("\nBenchmark complete.")
     print(f"Results: {csv_path}")
-    print(f"Metadata: {args.results / 'system_info.json'}")
+    print(
+        f"Metadata: {args.results / 'system_info.json'}"
+    )
 
 
 if __name__ == "__main__":
@@ -786,5 +929,8 @@ if __name__ == "__main__":
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
-        print("Benchmark interrupted", file=sys.stderr)
+        print(
+            "Benchmark interrupted",
+            file=sys.stderr,
+        )
         sys.exit(130)
