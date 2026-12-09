@@ -1,6 +1,6 @@
 
 #!/usr/bin/env python3
-"""CANBench Phase 6: reproducible controlled benchmark harness."""
+"""CANBench Phase 6: reproducible and disk-safe benchmark harness."""
 
 import argparse
 import csv
@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import time
+
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,6 +33,8 @@ LOADS = {
     "high": 5000,
     "unthrottled": None,
 }
+
+MIB = 1024 * 1024
 
 FIELDS = [
     "implementation", "load", "trial", "run_order",
@@ -63,7 +66,6 @@ FIELDS = [
 
 
 def command_output(command):
-    """Run an informational command without raising on failure."""
     try:
         result = subprocess.run(
             command,
@@ -87,10 +89,8 @@ def read_text(path):
 
 
 def system_information(args):
-    """Collect reproducibility information."""
-
-    cpu_model = None
     cpuinfo = read_text("/proc/cpuinfo")
+    cpu_model = None
 
     if cpuinfo:
         for line in cpuinfo.splitlines():
@@ -98,11 +98,8 @@ def system_information(args):
                 cpu_model = line.split(":", 1)[-1].strip()
                 break
 
-    governor_root = Path(
-        "/sys/devices/system/cpu/cpufreq"
-    )
-
     governors = {}
+    governor_root = Path("/sys/devices/system/cpu/cpufreq")
 
     for path in sorted(
         governor_root.glob("policy*/scaling_governor")
@@ -112,14 +109,12 @@ def system_information(args):
     git_commit = command_output(
         ["git", "-C", str(ROOT), "rev-parse", "HEAD"]
     )
-
     git_status = command_output(
         ["git", "-C", str(ROOT), "status", "--porcelain"]
     )
 
     return {
-        "timestamp_utc":
-            datetime.now(timezone.utc).isoformat(),
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "hostname": platform.node(),
         "operating_system": platform.platform(),
         "kernel_version": platform.release(),
@@ -150,12 +145,15 @@ def system_information(args):
         "reset_interface": args.reset_interface,
         "capture_start_delay_s": 0.5,
         "post_generator_drain_delay_s": 0.3,
+        "generator_quiet": True,
+        "keep_logs": args.keep_logs,
+        "min_free_mib": args.min_free_mib,
+        "max_log_mib": args.max_log_mib,
+        "disk_check_interval_s": 0.1,
     }
 
 
 def stop_process(proc, timeout=20):
-    """Stop one benchmark-owned process cleanly."""
-
     if proc is None:
         return None
 
@@ -170,12 +168,11 @@ def stop_process(proc, timeout=20):
         proc.kill()
         proc.wait()
         raise RuntimeError(
-            f"Process failed to stop: {proc.args}"
+            f"Process did not stop cleanly: {proc.args}"
         )
 
 
 def cleanup_process(proc):
-    """Best-effort cleanup after a failed or interrupted run."""
     if proc is not None and proc.poll() is None:
         try:
             stop_process(proc, timeout=3)
@@ -184,22 +181,19 @@ def cleanup_process(proc):
 
 
 def with_cpu_affinity(command, cpu):
-    """Optionally run a command on a specific CPU."""
     if cpu is None:
         return command
-
     return ["taskset", "-c", str(cpu), *command]
 
 
 def generator_command(load, seconds, cpu=None):
-    """Build the reproducible traffic workload."""
-
     rate = LOADS[load]
 
     cmd = [
         str(GENERATOR),
         "--seed", str(SEED),
         "--duration", str(seconds),
+        "--quiet",
     ]
 
     if rate is None:
@@ -211,19 +205,67 @@ def generator_command(load, seconds, cpu=None):
     return with_cpu_affinity(cmd, cpu)
 
 
+def available_disk_mib(path):
+    return shutil.disk_usage(path).free / MIB
+
+
+def check_disk_space(path, minimum_mib):
+    free_mib = available_disk_mib(path)
+
+    if free_mib < minimum_mib:
+        raise RuntimeError(
+            f"Insufficient disk space: {free_mib:.1f} MiB "
+            f"free, minimum required {minimum_mib} MiB"
+        )
+
+
+def monitor_generator(
+    generator,
+    capture,
+    log_path,
+    results_root,
+    seconds,
+    min_free_mib,
+    max_log_mib,
+):
+    """Wait for traffic while enforcing disk safety limits."""
+
+    deadline = time.monotonic() + seconds + 30
+
+    while generator.poll() is None:
+        if capture.poll() is not None:
+            raise RuntimeError(
+                "Capture exited during traffic generation"
+            )
+
+        check_disk_space(results_root, min_free_mib)
+
+        if log_path.is_file():
+            size_mib = log_path.stat().st_size / MIB
+
+            if size_mib > max_log_mib:
+                raise RuntimeError(
+                    f"Temporary capture log exceeded "
+                    f"{max_log_mib} MiB"
+                )
+
+        if time.monotonic() > deadline:
+            raise RuntimeError(
+                "Traffic generator exceeded its timeout"
+            )
+
+        time.sleep(0.1)
+
+    return generator.returncode
+
+
 def reset_interface(interface):
-    """Optionally reset a virtual CAN interface.
-
-    Requires sufficient network-administration privileges.
-    """
-
     print(f"  Resetting {interface}...", flush=True)
 
     subprocess.run(
         ["ip", "link", "set", interface, "down"],
         check=True,
     )
-
     subprocess.run(
         ["ip", "link", "set", interface, "up"],
         check=True,
@@ -231,52 +273,43 @@ def reset_interface(interface):
 
 
 def perform_warmup(args, load, run_dir):
-    """Generate warm-up traffic before starting measurement."""
-
     if args.warmup == 0:
         return
 
-    print(
-        f"  Warm-up: {args.warmup}s",
-        flush=True,
-    )
-
-    warmup_log = run_dir / "warmup.stdout.txt"
+    print(f"  Warm-up: {args.warmup}s", flush=True)
 
     cmd = generator_command(
-        load,
-        args.warmup,
-        args.generator_cpu,
+        load, args.warmup, args.generator_cpu
     )
 
-    with warmup_log.open("w") as output:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=ROOT,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-        )
+    warmup_error = run_dir / "warmup.stderr.txt"
+    proc = None
 
-        try:
+    try:
+        with warmup_error.open("w") as error_file:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=ROOT,
+                stdout=subprocess.DEVNULL,
+                stderr=error_file,
+            )
+
             exit_code = proc.wait(
                 timeout=args.warmup + 30
             )
-        finally:
-            cleanup_process(proc)
 
-    if exit_code != 0:
-        raise RuntimeError(
-            f"Warm-up generator failed: {warmup_log}"
-        )
+        if exit_code != 0:
+            raise RuntimeError(
+                f"Warm-up generator failed: {warmup_error}"
+            )
+
+    finally:
+        cleanup_process(proc)
 
 
 def load_summary(path, implementation, interface):
-    """Parse and validate the Phase 5 JSON output."""
-
     if not path.is_file():
-        raise RuntimeError(
-            f"Missing summary JSON: {path}"
-        )
+        raise RuntimeError(f"Missing summary JSON: {path}")
 
     with path.open() as f:
         data = json.load(f)
@@ -307,21 +340,15 @@ def load_summary(path, implementation, interface):
     queue_drops = frames["queue_full_drops"]
 
     if received != queued + queue_drops:
-        raise RuntimeError(
-            "Received/queued counters inconsistent"
-        )
+        raise RuntimeError("Inconsistent received/queued counters")
 
     if queued != written:
-        raise RuntimeError(
-            "Capture queue did not fully drain"
-        )
+        raise RuntimeError("Capture queue did not fully drain")
 
     latency = data["latency"]
 
     if latency["samples"] != written:
-        raise RuntimeError(
-            "Latency sample count mismatch"
-        )
+        raise RuntimeError("Latency sample count mismatch")
 
     cpu = data["cpu"]
     switches = data["context_switches"]
@@ -339,19 +366,16 @@ def load_summary(path, implementation, interface):
     return {
         "elapsed_s": data["elapsed_s"],
         "capture_failed": data["capture_failed"],
-
         "received": received,
         "queued": queued,
         "written": written,
         "kernel_drops_observed": kernel_drops,
         "queue_full_drops": queue_drops,
         "observed_kernel_drop_fraction": drop_fraction,
-
         "written_frames_per_s":
             data["throughput"]["written_frames_per_s"],
         "log_mib_per_s":
             data["throughput"]["log_mib_per_s"],
-
         "latency_samples": latency["samples"],
         "latency_p50_us": latency["p50_upper_us"],
         "latency_p95_us": latency["p95_upper_us"],
@@ -359,36 +383,28 @@ def load_summary(path, implementation, interface):
         "latency_max_us": latency["max_us"],
         "latency_overflow_threshold_us":
             latency["percentile_overflow_threshold_us"],
-
         "cpu_user_s": cpu["user_s"],
         "cpu_system_s": cpu["system_s"],
         "cpu_total_s": cpu["total_s"],
-        "cpu_us_per_frame":
-            cpu["us_per_written_frame"],
+        "cpu_us_per_frame": cpu["us_per_written_frame"],
         "cpu_average_one_core_pct":
             cpu["average_one_core_pct"],
-
         "context_switches_voluntary":
             switches["voluntary"],
         "context_switches_involuntary":
             switches["involuntary"],
         "context_switches_total":
             switches["total"],
-
         "peak_rss_kib": memory["peak_rss_kib"],
         "minor_faults": memory["minor_faults"],
         "major_faults": memory["major_faults"],
-
         "bus_bitrate_bps": bus["bitrate_bps"],
         "bus_estimated_bits": bus["estimated_bits"],
         "bus_estimated_load_pct":
             bus["estimated_load_pct"],
         "bus_error_frames": bus["error_frames"],
-        "bus_untracked_frames":
-            bus["untracked_frames"],
-        "bus_wire_load_measured":
-            bus["wire_load_measured"],
-
+        "bus_untracked_frames": bus["untracked_frames"],
+        "bus_wire_load_measured": bus["wire_load_measured"],
         "dead_node_count": len(nodes),
         "dead_node_silence_events": sum(
             n["silence_events"] for n in nodes
@@ -399,18 +415,11 @@ def load_summary(path, implementation, interface):
     }
 
 
-def run_trial(
-    name,
-    binary,
-    load,
-    trial,
-    run_order,
-    args,
-):
-    """Execute one isolated benchmark run."""
+def run_trial(name, binary, load, trial, run_order, args):
+    """Execute a benchmark with temporary-log cleanup."""
 
     run_dir = (
-        args.results.resolve()
+        args.results
         / load
         / f"trial_{trial}"
         / name
@@ -421,7 +430,7 @@ def run_trial(
     log_path = run_dir / "capture.bin"
     summary_path = run_dir / "summary.json"
     capture_output = run_dir / "capture.stdout.txt"
-    generator_output = run_dir / "generator.stdout.txt"
+    generator_error = run_dir / "generator.stderr.txt"
 
     metric_files = [
         run_dir / "latency.csv",
@@ -432,25 +441,23 @@ def run_trial(
         run_dir / "dead_nodes.csv",
     ]
 
-    # Prevent stale files from a previous invocation.
     for path in [log_path, summary_path, *metric_files]:
         path.unlink(missing_ok=True)
+
+    check_disk_space(args.results, args.min_free_mib)
 
     if args.reset_interface:
         reset_interface(args.interface)
 
     perform_warmup(args, load, run_dir)
 
-    # Warm-up is completed before capture starts.
-    capture_cmd = [
-        str(binary),
-        args.interface,
-        str(log_path),
-        *[str(p) for p in metric_files],
-    ]
-
     capture_cmd = with_cpu_affinity(
-        capture_cmd,
+        [
+            str(binary),
+            args.interface,
+            str(log_path),
+            *[str(path) for path in metric_files],
+        ],
         args.capture_cpu,
     )
 
@@ -470,7 +477,7 @@ def run_trial(
 
     try:
         with capture_output.open("w") as cap_out, \
-             generator_output.open("w") as gen_out:
+             generator_error.open("w") as gen_err:
 
             capture = subprocess.Popen(
                 capture_cmd,
@@ -484,38 +491,39 @@ def run_trial(
 
             if capture.poll() is not None:
                 raise RuntimeError(
-                    f"Capture exited before traffic: "
-                    f"{capture_output}"
+                    f"Capture exited before traffic: {capture_output}"
                 )
 
             generator = subprocess.Popen(
                 gen_cmd,
                 cwd=ROOT,
-                stdout=gen_out,
-                stderr=subprocess.STDOUT,
+                stdout=subprocess.DEVNULL,
+                stderr=gen_err,
             )
 
-            gen_exit = generator.wait(
-                timeout=args.seconds + 30
+            gen_exit = monitor_generator(
+                generator,
+                capture,
+                log_path,
+                args.results,
+                args.seconds,
+                args.min_free_mib,
+                args.max_log_mib,
             )
 
             if gen_exit != 0:
                 raise RuntimeError(
-                    f"Generator failed: {generator_output}"
+                    f"Generator failed: {generator_error}"
                 )
 
             if capture.poll() is not None:
                 raise RuntimeError(
-                    f"Capture exited prematurely: "
-                    f"{capture_output}"
+                    f"Capture exited prematurely: {capture_output}"
                 )
 
             time.sleep(0.3)
 
-            cap_exit = stop_process(
-                capture,
-                timeout=20,
-            )
+            cap_exit = stop_process(capture, timeout=20)
 
             if cap_exit != 0:
                 raise RuntimeError(
@@ -523,13 +531,11 @@ def run_trial(
                 )
 
         metrics = load_summary(
-            summary_path,
-            name,
-            args.interface,
+            summary_path, name, args.interface
         )
 
         if not log_path.is_file():
-            raise RuntimeError("Missing binary log")
+            raise RuntimeError("Missing binary capture log")
 
         log_bytes = log_path.stat().st_size
 
@@ -541,7 +547,7 @@ def run_trial(
         if metrics["written"] == 0:
             raise RuntimeError("No frames captured")
 
-        record = {
+        return {
             "implementation": name,
             "load": load,
             "trial": trial,
@@ -561,23 +567,20 @@ def run_trial(
             "generator_exit": gen_exit,
             "log_bytes": log_bytes,
             "run_directory": str(run_dir),
+            **metrics,
         }
 
-        record.update(metrics)
-
-        if not args.keep_logs:
-            log_path.unlink(missing_ok=True)
-
-        return record
-
     finally:
+        # Stop the generator first, then the capture.
         cleanup_process(generator)
         cleanup_process(capture)
 
+        # Delete temporary binary logs, even on failure.
+        if not args.keep_logs:
+            log_path.unlink(missing_ok=True)
+
 
 def validate_configuration(args, parser):
-    """Validate executables and benchmarking options."""
-
     for binary in [*PROGRAMS.values(), GENERATOR]:
         if not binary.is_file():
             parser.error(f"Missing executable: {binary}")
@@ -590,6 +593,9 @@ def validate_configuration(args, parser):
 
     if args.warmup < 0 or args.cooldown < 0:
         parser.error("warmup/cooldown cannot be negative")
+
+    if args.min_free_mib < 1 or args.max_log_mib < 1:
+        parser.error("Disk safety limits must be positive")
 
     if len(args.loads) != len(set(args.loads)):
         parser.error("Duplicate load levels are not allowed")
@@ -610,8 +616,8 @@ def validate_configuration(args, parser):
             for cpu in pinned:
                 if cpu not in available:
                     parser.error(
-                        f"CPU {cpu} is not in available "
-                        f"affinity set: {sorted(available)}"
+                        f"CPU {cpu} unavailable: "
+                        f"{sorted(available)}"
                     )
 
     if args.reset_interface:
@@ -619,10 +625,9 @@ def validate_configuration(args, parser):
             parser.error(
                 "--reset-interface requires root privileges"
             )
-
         if not args.interface.startswith("vcan"):
             parser.error(
-                "Automatic reset is restricted to vcan interfaces"
+                "Automatic reset restricted to vcan interfaces"
             )
 
     result = subprocess.run(
@@ -640,7 +645,7 @@ def validate_configuration(args, parser):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Reproducible CANBench benchmark harness"
+        description="Reproducible disk-safe CANBench harness"
     )
 
     parser.add_argument("--interface", default="vcan0")
@@ -660,19 +665,8 @@ def main():
         default=ROOT / "results" / "controlled",
     )
 
-    parser.add_argument(
-        "--warmup",
-        type=int,
-        default=2,
-        help="Warm-up traffic duration in seconds",
-    )
-
-    parser.add_argument(
-        "--cooldown",
-        type=float,
-        default=1.0,
-        help="Delay between benchmark runs",
-    )
+    parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--cooldown", type=float, default=1.0)
 
     parser.add_argument(
         "--order",
@@ -680,32 +674,24 @@ def main():
         default="alternating",
     )
 
+    parser.add_argument("--order-seed", type=int, default=67890)
+    parser.add_argument("--capture-cpu", type=int, default=None)
+    parser.add_argument("--generator-cpu", type=int, default=None)
+    parser.add_argument("--reset-interface", action="store_true")
+    parser.add_argument("--keep-logs", action="store_true")
+
     parser.add_argument(
-        "--order-seed",
+        "--min-free-mib",
         type=int,
-        default=67890,
+        default=1024,
+        help="Abort when available disk space falls below this",
     )
 
     parser.add_argument(
-        "--capture-cpu",
+        "--max-log-mib",
         type=int,
-        default=None,
-    )
-
-    parser.add_argument(
-        "--generator-cpu",
-        type=int,
-        default=None,
-    )
-
-    parser.add_argument(
-        "--reset-interface",
-        action="store_true",
-    )
-
-    parser.add_argument(
-        "--keep-logs",
-        action="store_true",
+        default=512,
+        help="Maximum temporary binary log size per run",
     )
 
     args = parser.parse_args()
@@ -715,12 +701,11 @@ def main():
     args.results = args.results.resolve()
     args.results.mkdir(parents=True, exist_ok=True)
 
-    # Record system/environment information.
+    check_disk_space(args.results, args.min_free_mib)
+
     metadata = system_information(args)
 
-    metadata_path = args.results / "system_info.json"
-
-    with metadata_path.open("w") as f:
+    with (args.results / "system_info.json").open("w") as f:
         json.dump(metadata, f, indent=2)
 
     csv_path = args.results / "runs.csv"
@@ -734,20 +719,16 @@ def main():
     print(f"Warm-up: {args.warmup}s")
     print(f"Cooldown: {args.cooldown}s")
     print(f"Execution order: {args.order}")
-    print(f"Git commit: {metadata['git_commit']}")
-    print()
+    print(f"Minimum free disk: {args.min_free_mib} MiB")
+    print(f"Maximum log size: {args.max_log_mib} MiB")
+    print(f"Git commit: {metadata['git_commit']}\n")
 
     with csv_path.open("w", newline="") as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=FIELDS,
-        )
-
+        writer = csv.DictWriter(f, fieldnames=FIELDS)
         writer.writeheader()
 
         for load in args.loads:
             for trial in range(1, args.trials + 1):
-
                 order = list(PROGRAMS.items())
 
                 if args.order == "alternating":
@@ -757,24 +738,17 @@ def main():
                     rng.shuffle(order)
 
                 for index, (name, binary) in enumerate(
-                    order,
-                    start=1,
+                    order, start=1
                 ):
                     print(
-                        f"Running {name} | "
-                        f"load={load} | "
+                        f"Running {name} | load={load} | "
                         f"trial={trial}/{args.trials} | "
                         f"order={index}",
                         flush=True,
                     )
 
                     record = run_trial(
-                        name,
-                        binary,
-                        load,
-                        trial,
-                        index,
-                        args,
+                        name, binary, load, trial, index, args
                     )
 
                     writer.writerow(record)
@@ -794,13 +768,12 @@ def main():
 
     print("\nBenchmark complete.")
     print(f"Results: {csv_path}")
-    print(f"System information: {metadata_path}")
+    print(f"Metadata: {args.results / 'system_info.json'}")
 
 
 if __name__ == "__main__":
     try:
         main()
-
     except (
         OSError,
         RuntimeError,
@@ -812,7 +785,6 @@ if __name__ == "__main__":
     ) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
-
     except KeyboardInterrupt:
         print("Benchmark interrupted", file=sys.stderr)
         sys.exit(130)
