@@ -1,29 +1,55 @@
-.DS_Store
+# Build artifacts
+/bin/
+/build/
+*.o
+*.d
+*.a
+*.so
 
+# Legacy root-level executables
 /capture
-/read_log
-/replay
 /capture_mutex
 /capture_ringbuff
+/read_log
+/replay
 /traffic_gen
 
+# Binary captures and temporary logs
 *.bin
+*.log
+*.tmp
+*.pcap
+*.pcapng
 
-*.txt
-*.csv
+# Local experiment outputs
+/*.csv
+/capture*.txt
+/frames*.txt
+/jitter*.txt
+/normal.txt
+/run*.txt
+/perf*.txt
+/perf.data*
+/summary_*.json
 
+# Generated benchmark data
+/results/logs/
+/results/generator_validation/
+/results/controlled/
+
+# Python environments and caches
+.venv/
+venv/
+env/
 __pycache__/
-*.pyc
-benchmark_old.py
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
 
+# Local development
+/benchmark_old.py
 .vscode/
 .idea/
 *.swp
 *~
-
-*.tmp
-*.log
-
-summary_*.json
-!summary_mutex.json
-!summary_ring.jsonresults/controlled/
+.DS_Store
