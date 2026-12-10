@@ -17,16 +17,16 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 SEED = 12345
 
 PROGRAMS = {
-    "mutex": ROOT / "capture_mutex",
-    "ring": ROOT / "capture_ringbuff",
+    "mutex": ROOT / "bin" / "capture_mutex",
+    "ring": ROOT / "bin" / "capture_ringbuff",
 }
 
-GENERATOR = ROOT / "traffic_gen"
+GENERATOR = ROOT / "bin" / "traffic_gen"
 
 LOADS = {
     "low": 100,

@@ -21,10 +21,10 @@ echo
 
 # Verify required scripts and binaries.
 for file in \
-    benchmark.py \
-    analyze_stats.py \
-    generate_charts.py \
-    generate_report.py
+    scripts/benchmark.py \
+    scripts/analyze_stats.py \
+    scripts/generate_charts.py \
+    scripts/generate_report.py
 do
     if [[ ! -f "$file" ]]; then
         echo "ERROR: Missing $file" >&2
@@ -33,9 +33,9 @@ do
 done
 
 for binary in \
-    capture_mutex \
-    capture_ringbuff \
-    traffic_gen
+    bin/capture_mutex \
+    bin/capture_ringbuff \
+    bin/traffic_gen
 do
     if [[ ! -x "$binary" ]]; then
         echo "ERROR: Missing executable $binary" >&2
@@ -87,7 +87,7 @@ fi
 echo "Step 1/4: Running controlled benchmarks"
 echo "----------------------------------------"
 
-"$PYTHON" benchmark.py \
+"$PYTHON" scripts/benchmark.py \
     --results "$RESULTS" \
     "${BENCH_ARGS[@]}"
 
@@ -95,7 +95,7 @@ echo
 echo "Step 2/4: Statistical analysis"
 echo "----------------------------------------"
 
-"$PYTHON" analyze_stats.py \
+"$PYTHON" scripts/analyze_stats.py \
     --input "$RESULTS/runs.csv" \
     --output "$RESULTS"
 
@@ -103,7 +103,7 @@ echo
 echo "Step 3/4: Generating charts"
 echo "----------------------------------------"
 
-"$PYTHON" generate_charts.py \
+"$PYTHON" scripts/generate_charts.py \
     --input "$RESULTS/stat_summary.csv" \
     --output "$RESULTS/charts"
 
@@ -111,7 +111,7 @@ echo
 echo "Step 4/4: Generating Markdown report"
 echo "----------------------------------------"
 
-"$PYTHON" generate_report.py \
+"$PYTHON" scripts/generate_report.py \
     --results "$RESULTS"
 
 # Verify every expected artifact.
