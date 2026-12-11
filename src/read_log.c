@@ -1,6 +1,6 @@
-#include <stdio.h>
-#include <stdint.h>
+#include <inttypes.h>
 #include <linux/can.h>
+#include <stdio.h>
 #include <string.h>
 
 struct log_record {
@@ -11,44 +11,97 @@ struct log_record {
     uint8_t data[8];
 };
 
-int main(void) {
-    FILE *log_file = fopen("can_log.bin", "rb");
+static void usage(FILE *out) {
+    fputs("Usage: read_log [--input FILE]\n"
+          "Print CAN frames and timestamp deltas from a CANBench log.\n"
+          "  --input FILE  Read FILE (default: can_log.bin)\n"
+          "  -h, --help    Show this help\n", out);
+}
 
-    if (log_file == NULL) {
-        perror("fopen");
-        return 1;
-    }
-
+static int read_log(FILE *file, const char *path) {
     struct log_record record;
-    memset(&record, 0, sizeof(record));
-
     uint64_t previous_timestamp = 0;
 
-    while (fread(&record, sizeof(record), 1, log_file) == 1) {
-        printf("Sequence: %u Timestamp: %lu ns ID: 0x%X DLC: %u\n", record.sequence, record.timestamp_ns, record.can_id & CAN_EFF_MASK, record.dlc);
-        
-        printf("DATA:");
-        for (int i = 0; i < record.dlc; i++) {
-            printf(" %02X", record.data[i]);
-        }
-        printf("\n");
+    for (;;) {
+        size_t n = fread(&record, 1, sizeof(record), file);
 
-        if (previous_timestamp != 0) {
-            uint64_t delta_ns = record.timestamp_ns - previous_timestamp;
-            printf("Delta: %lu ns\n", delta_ns);
+        if (ferror(file)) {
+            perror(path);
+            return 1;
         }
+
+        if (n == 0)
+            break;
+
+        if (n != sizeof(record)) {
+            fprintf(stderr, "%s: truncated record (%zu of %zu bytes)\n",
+                    path, n, sizeof(record));
+            return 1;
+        }
+
+        if (record.dlc > sizeof(record.data)) {
+            fprintf(stderr, "%s: invalid DLC %u at sequence %" PRIu32 "\n",
+                    path, (unsigned)record.dlc, record.sequence);
+            return 1;
+        }
+
+        printf("Sequence: %" PRIu32 " Timestamp: %" PRIu64
+               " ns ID: 0x%" PRIX32 " DLC: %u\n",
+               record.sequence, record.timestamp_ns,
+               record.can_id & CAN_EFF_MASK, (unsigned)record.dlc);
+
+        printf("DATA:");
+
+        for (size_t i = 0; i < record.dlc; i++)
+            printf(" %02X", (unsigned)record.data[i]);
+
+        putchar('\n');
+
+        if (previous_timestamp != 0)
+            printf("Delta: %" PRIu64 " ns\n",
+                   record.timestamp_ns - previous_timestamp);
 
         previous_timestamp = record.timestamp_ns;
-
-        printf("\n");
+        putchar('\n');
     }
 
-    if (ferror(log_file)) {
-        perror("fread");
-        fclose(log_file);
+    if (fflush(stdout) == EOF || ferror(stdout)) {
+        fputs("read_log: failed to write output\n", stderr);
         return 1;
     }
 
-    fclose(log_file);
     return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *path = "can_log.bin";
+
+    if (argc == 2 && (!strcmp(argv[1], "-h") ||
+                      !strcmp(argv[1], "--help"))) {
+        usage(stdout);
+        return 0;
+    }
+
+    if (argc != 1) {
+        if (argc != 3 || strcmp(argv[1], "--input") ||
+            !argv[2][0] || argv[2][0] == '-') {
+            fputs("read_log: expected --input FILE or --help\n", stderr);
+            usage(stderr);
+            return 2;
+        }
+
+        path = argv[2];
+    }
+
+    FILE *file = fopen(path, "rb");
+
+    if (!file) {
+        perror(path);
+        return 1;
+    }
+
+    int status = read_log(file, path);
+
+    fclose(file);
+    return status;
 }
