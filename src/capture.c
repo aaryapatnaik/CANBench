@@ -1,14 +1,12 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <sys/socket.h>
-#include <sys/ioctl.h>
-#include <net/if.h>
-#include <time.h>
 #include <linux/can.h>
 #include <linux/can/raw.h>
+#include <net/if.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
 
 struct log_record {
     uint64_t timestamp_ns;
@@ -18,54 +16,92 @@ struct log_record {
     uint8_t data[8];
 };
 
-int main(void) {
-    int sock;
-    struct sockaddr_can addr;
-    struct ifreq ifr;
-    struct can_frame frame;
-    uint32_t sequence = 0;
+static void usage(FILE *out) {
+    fputs("Usage: capture [-i IFACE] [-o FILE]\n"
+          "  -i, --interface IFACE  CAN interface (default: vcan0)\n"
+          "  -o, --output FILE      Overwrite binary log (default: can_log.bin)\n"
+          "  -h, --help             Show this help\n"
+          "Press Ctrl+C to stop.\n", out);
+}
 
-    FILE *log_file = fopen("can_log.bin", "wb");
+int main(int argc, char **argv) {
+    const char *iface = "vcan0";
+    const char *output = "can_log.bin";
 
-    if (log_file == NULL) {
-        perror("fopen");
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            usage(stdout);
+            return 0;
+        }
+
+        int is_iface = !strcmp(arg, "-i") ||
+                       !strcmp(arg, "--interface");
+
+        if (!is_iface && strcmp(arg, "-o") &&
+            strcmp(arg, "--output")) {
+            fprintf(stderr, "capture: unexpected argument '%s'\n", arg);
+            usage(stderr);
+            return 2;
+        }
+
+        if (++i == argc || !argv[i][0] || argv[i][0] == '-') {
+            fprintf(stderr, "capture: %s requires a value\n", arg);
+            return 2;
+        }
+
+        if (is_iface)
+            iface = argv[i];
+        else
+            output = argv[i];
+    }
+
+    if (strlen(iface) >= IFNAMSIZ) {
+        fprintf(stderr, "capture: interface name exceeds %d bytes\n",
+                IFNAMSIZ - 1);
+        return 2;
+    }
+
+    unsigned index = if_nametoindex(iface);
+
+    if (!index) {
+        perror(iface);
         return 1;
     }
 
-    // created can socket
-    sock = socket(PF_CAN, SOCK_RAW, CAN_RAW);
+    int sock = socket(PF_CAN, SOCK_RAW, CAN_RAW);
 
     if (sock < 0) {
         perror("socket");
         return 1;
     }
 
-    strcpy(ifr.ifr_name, "vcan0"); // copied vcan0 into ifr for easy identification
+    struct sockaddr_can addr = {
+        .can_family = AF_CAN,
+        .can_ifindex = (int)index
+    };
 
-    // checking if theres an error
-    // ioctl is used to control devices
-    // returns -1 if theres an error and 0 if its fine
-    if (ioctl(sock, SIOCGIFINDEX, &ifr) < 0) {
-        perror("ioctl");
-        close(sock);
-        return 1;
-    }
-
-    memset(&addr, 0, sizeof(addr)); // setting every byte to 0 to erase leftover memory
-
-    addr.can_family = AF_CAN;
-    addr.can_ifindex = ifr.ifr_ifindex;
-
-    // attach vcan to socket
     if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("bind");
+        perror(iface);
         close(sock);
         return 1;
     }
 
-    printf("Listening on vcan0...\n");
+    // Open only after binding so a bad interface cannot truncate an old log.
+    FILE *log_file = fopen(output, "wb");
 
-    // getting can frames
+    if (!log_file) {
+        perror(output);
+        close(sock);
+        return 1;
+    }
+
+    struct can_frame frame;
+    uint32_t sequence = 0;
+
+    printf("Listening on %s...\n", iface);
+
     while (1) {
         ssize_t bytes_read = read(sock, &frame, sizeof(frame));
 
@@ -77,15 +113,14 @@ int main(void) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
 
-        // designing log record
         struct log_record record;
-        record.timestamp_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+        record.timestamp_ns = (uint64_t)ts.tv_sec * 1000000000ULL
+                            + (uint64_t)ts.tv_nsec;
         record.can_id = frame.can_id;
         record.sequence = sequence++;
         record.dlc = frame.can_dlc;
         memcpy(record.data, frame.data, 8);
 
-        // writing records contents to file
         size_t written = fwrite(&record, sizeof(record), 1, log_file);
 
         if (written != 1) {
@@ -95,17 +130,18 @@ int main(void) {
 
         fflush(log_file);
 
-        printf("[%ld.%09ld] ID: 0x%X DLC: %d DATA:", ts.tv_sec, ts.tv_nsec, frame.can_id & CAN_EFF_MASK, frame.can_dlc);
+        printf("[%ld.%09ld] ID: 0x%X DLC: %d DATA:",
+               ts.tv_sec, ts.tv_nsec,
+               frame.can_id & CAN_EFF_MASK, frame.can_dlc);
 
-        for (int i = 0; i < frame.can_dlc; i++) {
+        for (int i = 0; i < frame.can_dlc; i++)
             printf(" %02X", frame.data[i]);
-        }
 
         printf("\n");
     }
 
+    // Only read or write errors break the loop.
     fclose(log_file);
     close(sock);
-
-    return 0;
+    return 1;
 }
