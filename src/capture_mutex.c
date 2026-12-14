@@ -322,20 +322,92 @@ static void *consumer(void *arg) {
     return NULL;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 3 || argc > 9) {
-        fprintf(
-            stderr,
-            "Usage: %s <interface> <output.bin> "
-            "[latency.csv] [throughput.csv] "
-            "[jitter.csv] [memory.csv] "
-            "[can_stats.csv] [dead_nodes.csv]\n",
-            argv[0]
-        );
+static void usage(FILE *out) {
+    fputs("Usage: capture_mutex [-i IFACE] [-o FILE]\n"
+          "   or: capture_mutex IFACE FILE [latency.csv [throughput.csv\n"
+          "       [jitter.csv [memory.csv [can_stats.csv [dead_nodes.csv]]]]]]\n"
+          "  -i, --interface IFACE  CAN interface (default: vcan0)\n"
+          "  -o, --output FILE      Overwrite binary log (default: can_mutex.bin)\n"
+          "  -h, --help             Show this help and exit\n"
+          "Use positional arguments for optional CSV files.\n"
+          "Set CANBENCH_SUMMARY_JSON to export a JSON summary.\n"
+          "Press Ctrl+C to stop and drain the queue.\n", out);
+}
 
-        return 1;
+static int run_capture(int argc, char **argv);
+
+int main(int argc, char **argv) {
+    char *args[] = {argv[0], "vcan0", "can_mutex.bin", NULL};
+
+    if (argc == 1 || argv[1][0] == '-') {
+        for (int i = 1; i < argc; i++) {
+            const char *opt = argv[i];
+
+            if (!strcmp(opt, "-h") || !strcmp(opt, "--help")) {
+                usage(stdout);
+                return 0;
+            }
+
+            int slot;
+
+            if (!strcmp(opt, "-i") || !strcmp(opt, "--interface")) {
+                slot = 1;
+            } else if (!strcmp(opt, "-o") || !strcmp(opt, "--output")) {
+                slot = 2;
+            } else {
+                fprintf(stderr, "capture_mutex: unexpected argument '%s'\n", opt);
+                usage(stderr);
+                return 2;
+            }
+
+            if (++i >= argc || !argv[i][0] || argv[i][0] == '-') {
+                fprintf(stderr, "capture_mutex: %s requires a value\n", opt);
+                return 2;
+            }
+
+            args[slot] = argv[i];
+        }
+
+        argc = 3;
+        argv = args;
     }
 
+    if (argc < 3 || argc > 9) {
+        usage(stderr);
+        return 2;
+    }
+
+    if (!argv[1][0] || strlen(argv[1]) >= IFNAMSIZ) {
+        fprintf(stderr, "capture_mutex: interface must be 1 to %d bytes\n",
+                IFNAMSIZ - 1);
+        return 2;
+    }
+
+    const char *summary = getenv("CANBENCH_SUMMARY_JSON");
+
+    for (int i = 2; i < argc; i++) {
+        if (!argv[i][0] || argv[i][0] == '-') {
+            fprintf(stderr, "capture_mutex: expected a path at argument %d\n", i);
+            return 2;
+        }
+
+        if (summary && !strcmp(summary, argv[i])) {
+            fprintf(stderr, "capture_mutex: summary needs a separate file\n");
+            return 2;
+        }
+
+        for (int j = 2; j < i; j++) {
+            if (!strcmp(argv[i], argv[j])) {
+                fprintf(stderr, "capture_mutex: duplicate output '%s'\n", argv[i]);
+                return 2;
+            }
+        }
+    }
+
+    return run_capture(argc, argv);
+}
+
+static int run_capture(int argc, char **argv) {
     struct sigaction sa = {
         .sa_handler = handle_signal
     };
