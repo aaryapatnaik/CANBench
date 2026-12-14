@@ -1,13 +1,15 @@
-#include <string.h>
-#include <stdlib.h>
-#include <time.h>
-#include <unistd.h>
+#include <errno.h>
+#include <linux/can.h>
 #include <linux/can/raw.h>
+#include <math.h>
 #include <net/if.h>
 #include <stdint.h>
-#include <linux/can.h>
-#include <sys/socket.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
 
 struct log_record {
     uint64_t timestamp_ns;
@@ -17,24 +19,86 @@ struct log_record {
     uint8_t data[8];
 };
 
-int main(int argc, char *argv[]) {
+static void usage(FILE *out) {
+    fputs("Usage: replay [-i IFACE] [--input FILE] [--speed FACTOR]\n"
+          "  -i, --interface IFACE  Send frames on IFACE (default: vcan0)\n"
+          "      --input FILE       CANBench log (default: can_log.bin)\n"
+          "      --speed FACTOR     Positive multiplier (default: 1, 2 = twice as fast)\n"
+          "  -h, --help             Show this help\n", out);
+}
+
+int main(int argc, char **argv) {
+    const char *iface = "vcan0";
+    const char *input = "can_log.bin";
     double speed = 1.0;
 
-    if (argc == 3 && strcmp(argv[1], "--speed") == 0) {
-        speed = atof(argv[2]);
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            usage(stdout);
+            return 0;
+        }
+
+        int is_iface = !strcmp(arg, "-i") ||
+                       !strcmp(arg, "--interface");
+
+        if (!is_iface && strcmp(arg, "--input") &&
+            strcmp(arg, "--speed")) {
+            fprintf(stderr, "replay: unexpected argument '%s'\n", arg);
+            usage(stderr);
+            return 2;
+        }
+
+        if (++i == argc || !argv[i][0] ||
+            (argv[i][0] == '-' && strcmp(arg, "--speed"))) {
+            fprintf(stderr, "replay: %s requires a value\n", arg);
+            return 2;
+        }
+
+        const char *value = argv[i];
+
+        if (is_iface) {
+            if (strlen(value) >= IFNAMSIZ) {
+                fprintf(stderr,
+                        "replay: interface name exceeds %d bytes\n",
+                        IFNAMSIZ - 1);
+                return 2;
+            }
+
+            iface = value;
+
+        } else if (!strcmp(arg, "--input")) {
+            input = value;
+
+        } else {
+            char *end;
+            errno = 0;
+
+            speed = strtod(value, &end);
+
+            if (errno || end == value || *end ||
+                !isfinite(speed) || speed <= 0) {
+                fprintf(stderr,
+                        "replay: invalid speed '%s', expected a positive finite number\n",
+                        value);
+                return 2;
+            }
+        }
     }
 
-    if (speed <= 0) {
-        printf("Speed must be greater than 0.\n");
+    FILE *log_file = fopen(input, "rb");
+
+    if (!log_file) {
+        perror(input);
         return 1;
     }
 
-    printf("Replay speed: %.2fx\n", speed);
+    unsigned int ifindex = if_nametoindex(iface);
 
-    FILE *log_file = fopen("can_log.bin", "rb");
-
-    if (log_file == NULL) {
-        perror("fopen");
+    if (!ifindex) {
+        perror(iface);
+        fclose(log_file);
         return 1;
     }
 
@@ -46,33 +110,21 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    printf("CAN socket created successfully.\n");
-
-    unsigned int ifindex = if_nametoindex("vcan0");
-
-    if (ifindex == 0) {
-        perror("if_nametoindex");
-        fclose(log_file);
-        return 1;
-    }
-
-    printf("vcan0 interface index: %u\n", ifindex);
-    
-    struct sockaddr_can addr;
-
-    addr.can_family = AF_CAN;
-    addr.can_ifindex = ifindex;
+    struct sockaddr_can addr = {
+        .can_family = AF_CAN,
+        .can_ifindex = (int)ifindex
+    };
 
     if (bind(can_socket, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("bind");
+        perror(iface);
+        close(can_socket);
         fclose(log_file);
         return 1;
     }
 
-    printf("CAN socket bound to vcan0 successfully.\n");
+    printf("Replaying %s on %s at %.6gx\n", input, iface, speed);
 
     struct log_record record;
-
     uint64_t previous_timestamp = 0;
 
     while (fread(&record, sizeof(record), 1, log_file) == 1) {
@@ -87,8 +139,10 @@ int main(int argc, char *argv[]) {
             frame.data[i] = record.data[i];
         }
 
+        // Scale the original inter-frame timestamp delta.
         if (previous_timestamp != 0) {
-            uint64_t delay_ns = (record.timestamp_ns - previous_timestamp) / speed;
+            uint64_t delay_ns =
+                (record.timestamp_ns - previous_timestamp) / speed;
 
             struct timespec delay;
 
@@ -110,10 +164,15 @@ int main(int argc, char *argv[]) {
         previous_timestamp = record.timestamp_ns;
     }
 
-    printf("Replay complete.\n");
+    int status = ferror(log_file) ? 1 : 0;
+
+    if (status)
+        perror(input);
+    else
+        printf("Replay complete.\n");
 
     fclose(log_file);
     close(can_socket);
 
-    return 0;
+    return status;
 }
