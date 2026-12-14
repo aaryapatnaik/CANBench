@@ -1,4 +1,3 @@
-
 #define _POSIX_C_SOURCE 200809L
 
 #include <stdio.h>
@@ -90,43 +89,66 @@ uint32_t make_node_seed(uint32_t seed, uint32_t id)
     return x;
 }
 
-// Parse an unsigned 32-bit decimal number
-int parse_u32(const char *str, uint32_t *value)
+static void usage(FILE *out)
 {
-    char *end;
-    errno = 0;
+    fputs("Usage: traffic_gen [OPTIONS] ID:RATE:DLC:PATTERN [...]\n"
+          "Generate Classic CAN frames for 1 to 32 distinct nodes.\n"
+          "  ID       Hexadecimal, 0x000 through 0x7FF (0x prefix optional)\n"
+          "  RATE     Decimal frames per second, 1 to 1000000\n"
+          "  DLC      Payload bytes, 0 to 8\n"
+          "  PATTERN  fixed, counter, alternate, random\n\n"
+          "  -i, --interface IFACE  SocketCAN interface (default: vcan0)\n"
+          "      --seed N           Unsigned 32-bit seed (default: 1)\n"
+          "      --count N          Positive attempts per node (default: 10)\n"
+          "      --duration SEC     Positive whole seconds instead of --count\n"
+          "      --jitter-us N      Maximum jitter in us (default: 0, max: 1000000)\n"
+          "                         Must be less than half each node's period.\n"
+          "      --silent ID:START_MS:DURATION_MS  One silence window, duration > 0\n"
+          "      --unthrottled      Ignore rates, disable pacing (no jitter or silence)\n"
+          "  -q, --quiet            Suppress frame lines, retain summary\n"
+          "  -h, --help             Print this help and exit\n\n"
+          "Example: traffic_gen -i vcan0 --seed 12345 --count 10 0x123:100:8:counter\n",
+          out);
+}
 
-    if (*str == '\0' || *str == '-') {
+// Parse one field without accepting signs, whitespace or integer overflow.
+static int parse_field(const char **cursor, int base, char separator,
+                       uint32_t *value)
+{
+    const char *s = *cursor;
+    const char *digits = base == 16 ? "0123456789abcdefABCDEF" : "0123456789";
+    if (!*s || !strchr(digits, *s)) {
         return -1;
     }
 
-    unsigned long result = strtoul(str, &end, 10);
-
-    if (errno != 0 || *end != '\0' || result > UINT32_MAX) {
+    char *end;
+    errno = 0;
+    unsigned long result = strtoul(s, &end, base);
+    if (errno || result > UINT32_MAX || *end != separator) {
         return -1;
     }
 
     *value = (uint32_t)result;
+    *cursor = separator ? end + 1 : end;
     return 0;
 }
 
-// Parse ID:RATE:DLC:PATTERN
-int parse_node(const char *arg, NodeConfig *node)
+static int parse_u32(const char *str, uint32_t *value)
 {
-    unsigned int id, rate, dlc;
-    char pattern[32];
-    char extra;
+    return parse_field(&str, 10, '\0', value);
+}
 
-    if (sscanf(arg, "%x:%u:%u:%31[a-z]%c",
-               &id, &rate, &dlc, pattern, &extra) != 4) {
+static int parse_node(const char *arg, NodeConfig *node)
+{
+    uint32_t id, rate, dlc;
+    if (parse_field(&arg, 16, ':', &id) ||
+        parse_field(&arg, 10, ':', &rate) ||
+        parse_field(&arg, 10, ':', &dlc) ||
+        id > CAN_SFF_MASK || !rate || rate > 1000000 || dlc > 8) {
         return -1;
     }
 
-    if (id > 0x7FF || rate == 0 ||
-        rate > 1000000 || dlc > 8) {
-        return -1;
-    }
-
+    const char *pattern = arg;
     node->can_id = id;
     node->rate = rate;
     node->dlc = (uint8_t)dlc;
@@ -153,21 +175,12 @@ int parse_silence(const char *arg,
                   uint32_t *start_ms,
                   uint32_t *duration_ms)
 {
-    unsigned int parsed_id, start, duration;
-    char extra;
-
-    if (sscanf(arg, "%x:%u:%u%c",
-               &parsed_id, &start, &duration, &extra) != 3) {
+    if (parse_field(&arg, 16, ':', id) ||
+        parse_field(&arg, 10, ':', start_ms) ||
+        parse_u32(arg, duration_ms) ||
+        *id > CAN_SFF_MASK || !*duration_ms) {
         return -1;
     }
-
-    if (parsed_id > 0x7FF || duration == 0) {
-        return -1;
-    }
-
-    *id = parsed_id;
-    *start_ms = start;
-    *duration_ms = duration;
     return 0;
 }
 
@@ -333,21 +346,34 @@ int main(int argc, char *argv[])
     uint32_t silent_duration_ms = 0;
     int silence_requested = 0;
 
+    const char *iface = "vcan0";
+
     // Parse command-line arguments
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--seed") == 0) {
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            usage(stdout);
+            return 0;
+        } else if (!strcmp(argv[i], "--interface") || !strcmp(argv[i], "-i")) {
+            if (++i >= argc || !argv[i][0] || argv[i][0] == '-' ||
+                strlen(argv[i]) >= IF_NAMESIZE) {
+                fprintf(stderr, "Expected interface name of 1 to %d bytes\n",
+                        IF_NAMESIZE - 1);
+                return 2;
+            }
+            iface = argv[i];
+        } else if (strcmp(argv[i], "--seed") == 0) {
             if (++i >= argc ||
                 parse_u32(argv[i], &seed) < 0) {
-                fprintf(stderr, "Invalid seed\n");
-                return 1;
+                fprintf(stderr, "--seed requires an unsigned 32-bit integer\n");
+                return 2;
             }
 
         } else if (strcmp(argv[i], "--jitter-us") == 0) {
             if (++i >= argc ||
                 parse_u32(argv[i], &jitter_us) < 0 ||
                 jitter_us > 1000000) {
-                fprintf(stderr, "Invalid jitter value\n");
-                return 1;
+                fprintf(stderr, "--jitter-us requires an integer from 0 to 1000000\n");
+                return 2;
             }
 
         } else if (strcmp(argv[i], "--silent") == 0) {
@@ -357,8 +383,8 @@ int main(int argc, char *argv[])
                               &silent_start_ms,
                               &silent_duration_ms) < 0) {
                 fprintf(stderr,
-                        "Invalid silence configuration\n");
-                return 1;
+                        "Expected one --silent ID:START_MS:DURATION_MS with positive duration\n");
+                return 2;
             }
 
             silence_requested = 1;
@@ -367,8 +393,8 @@ int main(int argc, char *argv[])
             if (++i >= argc ||
                 parse_u32(argv[i], &count) < 0 ||
                 count == 0) {
-                fprintf(stderr, "Invalid count\n");
-                return 1;
+                fprintf(stderr, "--count requires a positive integer\n");
+                return 2;
             }
 
             count_specified = 1;
@@ -377,30 +403,37 @@ int main(int argc, char *argv[])
             if (++i >= argc ||
                 parse_u32(argv[i], &duration) < 0 ||
                 duration == 0) {
-                fprintf(stderr, "Invalid duration\n");
-                return 1;
+                fprintf(stderr, "--duration requires positive whole seconds\n");
+                return 2;
             }
 
             duration_specified = 1;
 
-        } else if (strcmp(argv[i], "--quiet") == 0) {
+        } else if (!strcmp(argv[i], "--quiet") || !strcmp(argv[i], "-q")) {
             quiet = 1;
 
         } else if (strcmp(argv[i], "--unthrottled") == 0) {
             unthrottled = 1;
 
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "Unknown option: %s (see --help)\n", argv[i]);
+            return 2;
         } else {
-            if (num_nodes >= MAX_NODES ||
-                parse_node(argv[i], &nodes[num_nodes]) < 0) {
-                fprintf(stderr, "Invalid node: %s\n", argv[i]);
-                return 1;
+            if (num_nodes >= MAX_NODES) {
+                fprintf(stderr, "At most %d nodes are supported\n", MAX_NODES);
+                return 2;
+            }
+
+            if (parse_node(argv[i], &nodes[num_nodes]) < 0) {
+                fprintf(stderr, "Invalid node: %s (expected ID:RATE:DLC:PATTERN, see --help)\n", argv[i]);
+                return 2;
             }
 
             // Reject duplicate CAN IDs
             for (int j = 0; j < num_nodes; j++) {
                 if (nodes[j].can_id == nodes[num_nodes].can_id) {
                     fprintf(stderr, "Duplicate CAN ID\n");
-                    return 1;
+                    return 2;
                 }
             }
 
@@ -409,26 +442,20 @@ int main(int argc, char *argv[])
     }
 
     if (num_nodes == 0) {
-        fprintf(stderr,
-            "Usage: %s [--seed N] [--count N | --duration SEC]\n"
-            "       [--quiet] [--unthrottled] [--jitter-us N]\n"
-            "       [--silent ID:START_MS:DURATION_MS]\n"
-            "       ID:RATE:DLC:PATTERN [...]\n"
-            "Patterns: fixed, counter, alternate, random\n",
-            argv[0]);
-        return 1;
+        usage(stderr);
+        return 2;
     }
 
     if (count_specified && duration_specified) {
         fprintf(stderr,
                 "Use --count or --duration, not both\n");
-        return 1;
+        return 2;
     }
 
     if (unthrottled && (jitter_us > 0 || silence_requested)) {
         fprintf(stderr,
                 "Jitter and silence require paced mode\n");
-        return 1;
+        return 2;
     }
 
     // Configure each node
@@ -449,7 +476,7 @@ int main(int argc, char *argv[])
             fprintf(stderr,
                     "Jitter too large for ID=0x%03X\n",
                     node->can_id);
-            return 1;
+            return 2;
         }
 
         if (silence_requested && node->can_id == silent_id) {
@@ -468,7 +495,7 @@ int main(int argc, char *argv[])
 
     if (silence_requested && !silent_found) {
         fprintf(stderr, "Silent CAN ID not configured\n");
-        return 1;
+        return 2;
     }
 
     // Create SocketCAN socket
@@ -479,10 +506,10 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    unsigned int ifindex = if_nametoindex("vcan0");
+    unsigned int ifindex = if_nametoindex(iface);
 
     if (ifindex == 0) {
-        perror("if_nametoindex");
+        perror(iface);
         close(sock);
         return 1;
     }
