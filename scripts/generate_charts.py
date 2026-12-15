@@ -1,7 +1,3 @@
-
-#!/usr/bin/env python3
-"""CANBench Phase 6.5: generate benchmark comparison charts."""
-
 import argparse
 import csv
 import math
@@ -12,323 +8,300 @@ import matplotlib
 matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter, MaxNLocator, LogLocator
 
-ROOT = Path(__file__).resolve().parents[1]
 
-LOAD_ORDER = [
-    "low",
-    "medium",
-    "high",
-    "unthrottled",
-]
+BASE = Path(__file__).resolve().parents[1] / "results/controlled"
 
-LOAD_LABELS = {
-    "low": "Low\n100 FPS",
-    "medium": "Medium\n1,000 FPS",
-    "high": "High\n5,000 FPS",
+LOADS = {
+    "low": "100 FPS",
+    "medium": "1,000 FPS",
+    "high": "5,000 FPS",
     "unthrottled": "Unthrottled",
 }
 
-IMPLEMENTATIONS = {
-    "mutex": {
-        "label": "Mutex + Condvar",
-        "color": "#2878B5",
-        "marker": "o",
-    },
-    "ring": {
-        "label": "Lock-free SPSC Ring",
-        "color": "#E28A36",
-        "marker": "s",
-    },
+STYLES = {
+    "mutex": ("Mutex", "#2263AC", "o", 0.16),
+    "ring": ("SPSC ring", "#B44B13", "s", -0.16),
 }
 
 CHARTS = [
-    {
-        "metric": "written_frames_per_s",
-        "filename": "throughput.png",
-        "title": "Capture Throughput vs. Load",
-        "ylabel": "Written frames per second",
-    },
-    {
-        "metric": "latency_p50_us",
-        "filename": "latency_p50.png",
-        "title": "p50 Capture Latency vs. Load",
-        "ylabel": "Latency histogram upper bound (us)",
-    },
-    {
-        "metric": "latency_p95_us",
-        "filename": "latency_p95.png",
-        "title": "p95 Capture Latency vs. Load",
-        "ylabel": "Latency histogram upper bound (us)",
-    },
-    {
-        "metric": "latency_p99_us",
-        "filename": "latency_p99.png",
-        "title": "p99 Capture Latency vs. Load",
-        "ylabel": "Latency histogram upper bound (us)",
-    },
-    {
-        "metric": "kernel_drops_observed",
-        "filename": "kernel_drops.png",
-        "title": "Observed Kernel Drops vs. Load",
-        "ylabel": "Observed kernel drops per run",
-    },
-    {
-        "metric": "cpu_us_per_frame",
-        "filename": "cpu_per_frame.png",
-        "title": "CPU Time per Written Frame",
-        "ylabel": "CPU time per frame (us)",
-    },
-    {
-        "metric": "context_switches_total",
-        "filename": "context_switches.png",
-        "title": "Context Switches vs. Load",
-        "ylabel": "Total context switches per run",
-    },
-    {
-        "metric": "peak_rss_kib",
-        "filename": "memory.png",
-        "title": "Peak Resident Memory vs. Load",
-        "ylabel": "Peak RSS (KiB)",
-    },
+    (
+        "end_to_end_delivery_fraction",
+        "delivery",
+        "Frame delivery",
+        "Frames written as a percentage of frames successfully sent",
+    ),
+    (
+        "written_frames_per_s",
+        "throughput",
+        "Capture throughput",
+        "Frames written per second",
+    ),
+    (
+        "latency_p50_us",
+        "latency_p50",
+        "Median capture latency",
+        "Histogram upper bound (µs)",
+    ),
+    (
+        "latency_p95_us",
+        "latency_p95",
+        "P95 capture latency",
+        "Histogram upper bound (µs)",
+    ),
+    (
+        "latency_p99_us",
+        "latency_p99",
+        "P99 capture latency",
+        "Histogram upper bound (µs)",
+    ),
+    (
+        "kernel_drops_observed",
+        "kernel_drops",
+        "Kernel drops",
+        "Observed drops per run",
+    ),
+    (
+        "cpu_us_per_frame",
+        "cpu_per_frame",
+        "CPU time",
+        "µs per written frame",
+    ),
+    (
+        "context_switches_total",
+        "context_switches",
+        "Context switches",
+        "Switches per run",
+    ),
+    (
+        "peak_rss_kib",
+        "memory",
+        "Peak resident memory",
+        "KiB",
+    ),
 ]
 
 
-def read_statistics(path):
-    """Load statistical summaries indexed by load and metric."""
+def format_tick(value, position):
+    if abs(value) >= 1000 and float(value).is_integer():
+        return f"{value:,.0f}"
 
-    if not path.is_file():
-        raise ValueError(
-            f"Statistical summary not found: {path}"
-        )
-
-    required = {
-        "load",
-        "implementation",
-        "metric",
-        "n",
-        "mean",
-        "ci95_low",
-        "ci95_high",
-    }
-
-    results = {}
-
-    with path.open(newline="") as file:
-        reader = csv.DictReader(file)
-
-        if not required.issubset(reader.fieldnames or []):
-            missing = required - set(reader.fieldnames or [])
-            raise ValueError(
-                f"Missing columns: {sorted(missing)}"
-            )
-
-        for row in reader:
-            implementation = row["implementation"]
-
-            if implementation not in IMPLEMENTATIONS:
-                raise ValueError(
-                    f"Unknown implementation: {implementation}"
-                )
-
-            key = (
-                row["load"],
-                row["metric"],
-                implementation,
-            )
-
-            if key in results:
-                raise ValueError(
-                    f"Duplicate statistical result: {key}"
-                )
-
-            mean = float(row["mean"])
-            lower = float(row["ci95_low"])
-            upper = float(row["ci95_high"])
-            n = int(row["n"])
-
-            if not math.isfinite(mean):
-                raise ValueError(
-                    f"Invalid mean for {key}"
-                )
-
-            if n < 1:
-                raise ValueError(
-                    f"Invalid trial count for {key}"
-                )
-
-            if math.isfinite(lower) and math.isfinite(upper):
-                if lower > mean or upper < mean:
-                    raise ValueError(
-                        f"Invalid confidence interval for {key}"
-                    )
-
-            results[key] = {
-                "mean": mean,
-                "ci_low": lower,
-                "ci_high": upper,
-                "n": n,
-            }
-
-    if not results:
-        raise ValueError(
-            "Statistical summary contains no results"
-        )
-
-    return results
+    return f"{value:g}"
 
 
-def get_loads(results):
-    """Return measured loads in the intended sweep order."""
+def draw(data, loads, chart, out):
+    metric, name, title, unit = chart
 
-    present = {
-        load
-        for load, _, _ in results
-    }
-
-    return sorted(
-        present,
-        key=lambda load: (
-            LOAD_ORDER.index(load)
-            if load in LOAD_ORDER
-            else len(LOAD_ORDER),
-            load,
-        ),
-    )
-
-
-def draw_chart(chart, results, loads, output_dir):
-    """Plot mean and bootstrap confidence interval."""
-
-    fig, ax = plt.subplots(figsize=(9, 5.5))
-
-    metric = chart["metric"]
-
-    for implementation, style in IMPLEMENTATIONS.items():
-        x_values = []
-        means = []
-        lower_errors = []
-        upper_errors = []
-        confidence_available = True
-
-        offset = (
-            -0.08 if implementation == "mutex"
-            else 0.08
-        )
-
-        for index, load in enumerate(loads):
-            key = (load, metric, implementation)
-
-            if key not in results:
-                continue
-
-            item = results[key]
-
-            x_values.append(index + offset)
-            means.append(item["mean"])
-
-            lower = item["ci_low"]
-            upper = item["ci_high"]
-
-            if math.isfinite(lower) and math.isfinite(upper):
-                lower_errors.append(
-                    max(0.0, item["mean"] - lower)
-                )
-                upper_errors.append(
-                    max(0.0, upper - item["mean"])
-                )
-            else:
-                confidence_available = False
-                lower_errors.append(0.0)
-                upper_errors.append(0.0)
-
-        if not means:
-            continue
-
-        error_bars = None
-
-        if confidence_available:
-            error_bars = [
-                lower_errors,
-                upper_errors,
-            ]
-
-        ax.errorbar(
-            x_values,
-            means,
-            yerr=error_bars,
-            fmt=style["marker"] + "-",
-            color=style["color"],
-            label=style["label"],
-            linewidth=2,
-            markersize=8,
-            capsize=5,
-        )
-
-    ax.set_title(
-        chart["title"],
-        fontsize=15,
-        fontweight="bold",
-        pad=15,
-    )
-
-    ax.set_xlabel(
-        "Requested traffic load",
-        fontsize=11,
-    )
-
-    ax.set_ylabel(
-        chart["ylabel"],
-        fontsize=11,
-    )
-
-    ax.set_xticks(range(len(loads)))
-
-    ax.set_xticklabels([
-        LOAD_LABELS.get(load, load)
+    rows = [
+        data[load, metric, impl]
         for load in loads
-    ])
+        for impl in STYLES
+    ]
 
-    ax.set_xlim(-0.5, len(loads) - 0.5)
+    values = [
+        value
+        for row in rows
+        for value in row
+        if math.isfinite(value)
+    ]
 
-    ax.set_ylim(bottom=0)
-
-    ax.grid(
-        axis="y",
-        alpha=0.25,
-        linestyle="--",
+    delivery = name == "delivery"
+    log = not delivery and (
+        min(values) > 0
+        and max(values) / min(values) > 8
     )
 
-    ax.set_axisbelow(True)
+    fig, ax = plt.subplots(figsize=(10, 4.9))
 
-    ax.legend(
-        loc="best",
-        frameon=False,
+    fig.subplots_adjust(
+        left=0.17,
+        right=0.725,
+        top=0.77,
+        bottom=0.22,
     )
 
     fig.text(
-        0.5,
-        0.015,
-        "Points show trial means; error bars show "
-        "95% bootstrap confidence intervals where available.",
-        ha="center",
-        fontsize=8,
-        color="#555555",
+        0.045,
+        0.9,
+        title,
+        fontsize=19,
+        weight="bold",
+        color="#162E46",
     )
 
-    fig.tight_layout(rect=[0, 0.055, 1, 1])
+    fig.text(
+        0.045,
+        0.835,
+        unit + ("   ·   Log scale" if log else ""),
+        fontsize=11,
+        color="#44576A",
+    )
 
-    output_path = output_dir / chart["filename"]
+    ax.set_ylim(-0.5, len(loads) - 0.5)
+
+    ax.set_yticks(
+        range(len(loads)),
+        [LOADS[x] for x in reversed(loads)],
+    )
+
+    if log:
+        ax.set_xscale("log")
+
+        ax.set_xlim(
+            min(values) / 1.25,
+            max(values) * 1.25,
+        )
+
+        if max(values) / min(values) < 100:
+            ax.xaxis.set_major_locator(
+                LogLocator(base=10, subs=(1, 2, 5))
+            )
+
+    else:
+        top = max(values) or 1
+
+        ax.set_xlim(
+            -0.025 * top,
+            top * 1.05,
+        )
+
+        ax.xaxis.set_major_locator(MaxNLocator(5))
+
+    ax.xaxis.set_major_formatter(
+        FuncFormatter(format_tick)
+    )
+
+    if delivery:
+        ax.set_xlim(-0.025, 1.025)
+        ax.set_xticks([0, .2, .4, .6, .8, 1])
+        ax.xaxis.set_major_formatter(
+            FuncFormatter(lambda x, _: f"{x:.0%}")
+        )
+
+    ax.minorticks_off()
+
+    ax.tick_params(
+        length=0,
+        pad=9,
+        colors="#31475C",
+        labelsize=10,
+    )
+
+    ax.spines[:].set_visible(False)
+
+    ax.grid(
+        axis="x",
+        color="#DFE7EF",
+    )
+
+    for j, (label, color, _, _) in enumerate(STYLES.values()):
+        fig.text(
+            0.835 + 0.12 * j,
+            0.8,
+            ("● " if j == 0 else "■ ") + label,
+            color=color,
+            ha="right",
+            weight="bold",
+        )
+
+    for i, load in enumerate(reversed(loads)):
+        if i % 2:
+            ax.axhspan(
+                i - 0.5,
+                i + 0.5,
+                color="#F3F7FB",
+                zorder=-1,
+            )
+
+        for j, (impl, style) in enumerate(STYLES.items()):
+            _, color, marker, offset = style
+
+            mean, lo, hi = data[load, metric, impl]
+
+            y = i + offset
+
+            if math.isfinite(lo) and math.isfinite(hi):
+                ax.hlines(
+                    y,
+                    lo,
+                    hi,
+                    color=color,
+                    lw=2,
+                )
+
+                ax.plot(
+                    [lo, hi],
+                    [y, y],
+                    "|",
+                    color=color,
+                    ms=10,
+                )
+
+            ax.plot(
+                mean,
+                y,
+                marker,
+                color=color,
+                ms=7,
+            )
+
+            if name.startswith("latency"):
+                text = f"{mean:,.1f}"
+            else:
+                text = f"{mean:,.2f}".rstrip("0").rstrip(".")
+
+            if delivery:
+                text = f"{mean:.2%}"
+            elif mean and float(text.replace(",", "")) == 0:
+                text = f"{mean:.3g}"
+
+            ax.text(
+                1.20 + 0.216 * j,
+                i,
+                text,
+                transform=ax.get_yaxis_transform(),
+                ha="right",
+                va="center",
+                color=color,
+                fontsize=11,
+                weight="bold",
+            )
+
+    ci = any(
+        math.isfinite(lower) and math.isfinite(upper)
+        for _, lower, upper in rows
+    )
+
+    note = "Trial means" + (
+        "   ·   Whiskers show 95% bootstrap intervals where available"
+        if ci
+        else "   ·   Intervals unavailable"
+    )
+
+    fig.text(
+        0.045,
+        0.08,
+        note,
+        fontsize=9,
+        color="#46586B",
+    )
+
+    if "unthrottled" in loads:
+        fig.text(
+            0.045,
+            0.035,
+            "Unthrottled runs can have different offered rates.",
+            fontsize=9,
+            color="#46586B",
+        )
 
     fig.savefig(
-        output_path,
+        out / (name + ".png"),
         dpi=180,
-        bbox_inches="tight",
     )
 
     plt.close(fig)
-
-    return output_path
 
 
 def main():
@@ -339,70 +312,84 @@ def main():
     parser.add_argument(
         "--input",
         type=Path,
-        default=(
-            ROOT / "results/controlled/stat_summary.csv"
-        ),
+        default=BASE / "stat_summary.csv",
     )
 
     parser.add_argument(
         "--output",
         type=Path,
-        default=(
-            ROOT / "results/controlled/charts"
-        ),
+        default=BASE / "charts",
     )
 
     args = parser.parse_args()
 
-    results = read_statistics(args.input)
-    loads = get_loads(results)
+    data = {}
+    counts = []
+
+    with args.input.open(newline="") as f:
+        for row in csv.DictReader(f):
+            key = (
+                row["load"],
+                row["metric"],
+                row["implementation"],
+            )
+
+            if (
+                key in data
+                or key[0] not in LOADS
+                or key[2] not in STYLES
+                or int(row["n"]) < 1
+            ):
+                raise ValueError(
+                    f"Invalid or duplicate row: {key}"
+                )
+
+            counts.append(int(row["n"]))
+
+            mean = float(row["mean"])
+
+            lower, upper = (
+                float(row[column] or "nan")
+                for column in ("ci95_low", "ci95_high")
+            )
+
+            if (
+                not math.isfinite(mean)
+                or lower > mean
+                or upper < mean
+            ):
+                raise ValueError(
+                    f"Invalid mean or interval: {key}"
+                )
+
+            data[key] = mean, lower, upper
+
+    if not data:
+        raise ValueError("Empty summary")
+
+    if min(counts) < 5:
+        print(
+            "Warning: fewer than five trials in some groups. "
+            "Intervals are exploratory."
+        )
+
+    loads = [
+        load
+        for load in LOADS
+        if load in {key[0] for key in data}
+    ]
 
     args.output.mkdir(
         parents=True,
         exist_ok=True,
     )
 
-    print("\nCANBench Chart Generator")
-    print(f"Loads available: {', '.join(loads)}")
-
-    trial_counts = {
-        item["n"]
-        for item in results.values()
-    }
-
-    if min(trial_counts) < 5:
-        print(
-            "WARNING: Fewer than 5 trials in some "
-            "configurations. Confidence intervals "
-            "are exploratory."
-        )
-
-    print()
-
     for chart in CHARTS:
-        output_path = draw_chart(
-            chart,
-            results,
-            loads,
-            args.output,
-        )
+        draw(data, loads, chart, args.output)
+        print(f"Generated: {chart[1]}.png")
 
-        print(f"Generated: {output_path.name}")
-
-    print(
-        f"\nAll {len(CHARTS)} charts saved to "
-        f"{args.output}"
-    )
-
-    print(
-        "Note: Requested load is not the same as "
-        "measured offered traffic."
-    )
+    print(f"\nAll {len(CHARTS)} charts saved to {args.output}")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (OSError, ValueError) as exc:
-        print(f"ERROR: {exc}")
-        raise SystemExit(1)
+    main()
