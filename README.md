@@ -28,7 +28,7 @@ Under unthrottled traffic, the ring buffer recorded 20.3% higher capture through
 
 There is an important caveat here. The generator produced approximately 13.2% more traffic during the mutex runs. These results describe how each configuration behaved under saturation. The difference in offered traffic makes it difficult to isolate the effect of the queue implementation alone.
 
-![Capture throughput comparison](results/controlled/charts/throughput.png)
+![Capture throughput comparison](results/published/charts/throughput.png)
 
 ### Latency
 
@@ -47,7 +47,7 @@ The ring buffer performed better at 100 FPS, while the mutex implementation cons
 
 One thing I found interesting was that the mutex implementation continued to report low latency under saturation despite dropping a significant number of frames. The latency measurements only include frames that successfully reached the logging stage. Looking at latency alone would have given me an incomplete picture of how the system was performing.
 
-![P99 latency comparison](results/controlled/charts/latency_p99.png)
+![P99 latency comparison](results/published/charts/latency_p99.png)
 
 ### Frame delivery and loss
 
@@ -57,9 +57,9 @@ In several tests, the queue still had available space. The kernel was dropping f
 
 I added support for `SO_RXQ_OVFL` to track socket receive buffer overflows separately from application queue drops. This made it possible to identify where frame loss was occurring.
 
-![Frame delivery by workload](results/controlled/charts/delivery.png)
+![Frame delivery by workload](results/published/charts/delivery.png)
 
-The complete [benchmark report](results/controlled/report.md) includes the experimental configuration, statistical analysis, additional charts and limitations.
+The complete [benchmark report](results/published/report.md) includes the experimental configuration, statistical analysis, additional charts and limitations.
 
 ## How it works
 
@@ -383,7 +383,7 @@ The pipeline runs four stages.
 
 Results are written to `results/controlled/`.
 
-**Running the pipeline can overwrite existing results in this directory. Preserve any previous experiment you want to keep before starting another run.**
+The original 80 run experiment is preserved in [results/published/](results/published/). Running a new benchmark leaves the published dataset unchanged.
 
 ### Experimental methodology
 
