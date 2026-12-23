@@ -31,11 +31,21 @@
 /perf*.txt
 /perf.data*
 /summary_*.json
+/demo_results/
 
 # Generated benchmark data
+/results/benchmarks.csv
 /results/logs/
 /results/generator_validation/
 /results/controlled/
+
+# Profiling and coverage
+*.gcda
+*.gcno
+*.gcov
+gmon.out
+core
+core.*
 
 # Python environments and caches
 .venv/
