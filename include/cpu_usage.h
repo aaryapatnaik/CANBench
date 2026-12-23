@@ -75,7 +75,7 @@ static inline int cpu_usage_print(const CpuUsage *usage,
         printf("Context switches per 1000 written frames: n/a (no frames written)\n");
     }
 
-    /* Step 6: Memory usage and page faults.
+    /* Memory usage and page faults.
        Linux reports ru_maxrss in KiB.
        Peak RSS is a high-water mark, not an additive counter. */
     double peak_rss_mib = (double)end.ru_maxrss / 1024.0;

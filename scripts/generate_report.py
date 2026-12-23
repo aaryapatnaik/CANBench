@@ -1,6 +1,6 @@
 
 #!/usr/bin/env python3
-"""CANBench Phase 6: reproducible Markdown benchmark report."""
+"""CANBench: reproducible Markdown benchmark report."""
 
 import argparse
 import csv
@@ -575,7 +575,7 @@ def generate_report(results_dir):
         "generator then sends traffic for a configured "
         "duration. The harness allows capture draining, "
         "signals graceful shutdown, validates frame "
-        "counters, and collects Phase 5 instrumentation."
+        "counters, and collects capture and resource usage metrics."
     )
 
     add(

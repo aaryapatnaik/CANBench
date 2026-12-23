@@ -1,6 +1,6 @@
 
 #!/usr/bin/env python3
-"""CANBench Phase 6: paired statistical benchmark analysis."""
+"""CANBench: paired statistical benchmark analysis."""
 
 import argparse
 import csv

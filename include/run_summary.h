@@ -2,7 +2,7 @@
 #ifndef CANBENCH_RUN_SUMMARY_H
 #define CANBENCH_RUN_SUMMARY_H
 
-/* Phase 5: post-run JSON export; no per-frame work. */
+/* Export the JSON summary after capture to keep formatting out of the frame loop. */
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>

@@ -1,6 +1,6 @@
 
 #!/usr/bin/env bash
-# CANBench Phase 6.7: complete benchmarking pipeline.
+# CANBench: complete benchmarking pipeline.
 
 set -Eeuo pipefail
 

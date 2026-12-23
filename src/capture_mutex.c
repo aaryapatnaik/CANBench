@@ -262,6 +262,8 @@ static void *consumer(void *arg) {
 
         pthread_mutex_lock(&ctx->queue.mutex);
 
+        /* Recheck after every wakeup. Once production ends, drain
+         * any remaining records before exiting on an empty queue. */
         while (
             ctx->queue.count == 0 &&
             !ctx->queue.finished
@@ -725,7 +727,7 @@ static int run_capture(int argc, char **argv) {
         csv_error |= dead_error;
     }
 
-    /* Step 9: optional post-run JSON summary. */
+    /* Export the optional JSON summary after capture stops. */
     int summary_error = 0;
 
     const char *summary_path =

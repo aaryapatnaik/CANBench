@@ -84,6 +84,9 @@ static uint64_t monotonic_ns(void) {
            (uint64_t)ts.tv_nsec;
 }
 
+/* Only the producer advances tail. It can read its own index relaxed.
+ * Acquiring head ensures the consumer has finished copying a slot before
+ * reuse. Releasing tail publishes the completed record to the consumer. */
 static bool ring_push(RingBuffer *q, const LogRecord *record) {
     size_t tail =
         atomic_load_explicit(
@@ -111,6 +114,8 @@ static bool ring_push(RingBuffer *q, const LogRecord *record) {
     return true;
 }
 
+/* Only the consumer advances head. Acquire tail before reading the
+ * record, then release head after copying it so the producer can reuse it. */
 static bool ring_pop(RingBuffer *q, LogRecord *record) {
     size_t head =
         atomic_load_explicit(
@@ -359,6 +364,8 @@ static void *consumer(void *arg) {
                 memory_order_acquire
             )
         ) {
+            /* The producer may have published a final record between
+             * the first empty check and our acquire of finished. */
             if (!ring_pop(&ctx->ring, &record))
                 break;
 
@@ -811,7 +818,7 @@ static int run_capture(int argc, char **argv) {
         csv_error |= dead_error;
     }
 
-    /* Step 9: optional post-run JSON summary. */
+    /* Export the optional JSON summary after capture stops. */
     int summary_error = 0;
 
     const char *summary_path =
