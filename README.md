@@ -347,7 +347,7 @@ The benchmarking pipeline uses Python and Bash to automate workload generation, 
 python3 -m venv .venv
 source .venv/bin/activate
 
-python3 -m pip install matplotlib
+python3 -m pip install -r requirements.txt
 ```
 
 ### Run the full experiment

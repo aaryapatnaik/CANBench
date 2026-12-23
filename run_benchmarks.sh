@@ -125,6 +125,7 @@ REQUIRED_OUTPUTS=(
     "$RESULTS/paired_comparison.csv"
     "$RESULTS/report.md"
     "$RESULTS/charts/throughput.png"
+    "$RESULTS/charts/delivery.png"
     "$RESULTS/charts/latency_p50.png"
     "$RESULTS/charts/latency_p95.png"
     "$RESULTS/charts/latency_p99.png"

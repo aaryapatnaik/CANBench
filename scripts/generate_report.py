@@ -34,6 +34,7 @@ METRICS = {
 
 CHARTS = [
     ("throughput.png", "Capture throughput"),
+    ("delivery.png", "Frame delivery"),
     ("latency_p50.png", "p50 latency"),
     ("latency_p95.png", "p95 latency"),
     ("latency_p99.png", "p99 latency"),
