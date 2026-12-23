@@ -191,11 +191,12 @@ def with_cpu_affinity(command, cpu):
     return ["taskset", "-c", str(cpu), *command]
 
 
-def generator_command(load, seconds, cpu=None):
+def generator_command(load, seconds, cpu=None, *, interface):
     rate = LOADS[load]
 
     cmd = [
         str(GENERATOR),
+        "--interface", interface,
         "--seed", str(SEED),
         "--duration", str(seconds),
         "--quiet",
@@ -346,7 +347,7 @@ def perform_warmup(args, load, run_dir):
     print(f"  Warm-up: {args.warmup}s", flush=True)
 
     cmd = generator_command(
-        load, args.warmup, args.generator_cpu
+        load, args.warmup, args.generator_cpu, interface=args.interface
     )
 
     output_path = run_dir / "warmup.stdout.txt"
@@ -545,6 +546,7 @@ def run_trial(name, binary, load, trial, run_order, args):
         load,
         args.seconds,
         args.generator_cpu,
+        interface=args.interface,
     )
 
     capture_env = os.environ.copy()

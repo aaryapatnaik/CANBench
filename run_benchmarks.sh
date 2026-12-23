@@ -50,11 +50,7 @@ if ! "$PYTHON" -c "import matplotlib" 2>/dev/null; then
     exit 1
 fi
 
-# Exit immediately if the CAN interface is missing.
-if ! ip link show vcan0 >/dev/null 2>&1; then
-    echo "ERROR: vcan0 is unavailable." >&2
-    exit 1
-fi
+# benchmark.py validates the selected interface before starting traffic.
 
 mkdir -p "$RESULTS"
 
