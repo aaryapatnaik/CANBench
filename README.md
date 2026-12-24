@@ -458,3 +458,13 @@ If I were to extend this work, I would start by testing on physical CAN hardware
 | `bin/` | Locally compiled executables |
 | `Makefile` | Build configuration |
 | `run_benchmarks.sh` | Benchmark pipeline entry point |
+## Documentation
+
+* [System architecture](docs/architecture.md) explains the capture pipeline, queue implementations and memory ordering.
+* [Benchmark methodology](docs/methodology.md) describes the experimental setup, workload controls and statistical analysis.
+* [Published dataset](results/published/) contains the original measurements, system configuration and generated charts.
+* [Benchmark report](results/published/report.md) presents the complete experimental findings.
+
+## License
+
+CANBench is released under the [MIT License](LICENSE).
