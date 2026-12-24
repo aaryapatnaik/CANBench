@@ -1,9 +1,11 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include <errno.h>
+#include <inttypes.h>
 #include <linux/can.h>
 #include <linux/can/raw.h>
 #include <math.h>
 #include <net/if.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,17 +22,69 @@ struct log_record {
 };
 
 static void usage(FILE *out) {
-    fputs("Usage: replay [-i IFACE] [--input FILE] [--speed FACTOR]\n"
-          "  -i, --interface IFACE  Send frames on IFACE (default: vcan0)\n"
-          "      --input FILE       CANBench log (default: can_log.bin)\n"
-          "      --speed FACTOR     Positive multiplier (default: 1, 2 = twice as fast)\n"
-          "  -h, --help             Show this help\n", out);
+    fputs("Usage: replay [-i IFACE] [--input FILE] [--speed FACTOR] [--check]\n"
+          "  -i, --interface IFACE  CAN interface (default: vcan0)\n"
+          "      --input FILE       Completed capture (default: can_log.bin)\n"
+          "      --speed FACTOR     Positive multiplier (default: 1)\n"
+          "      --check            Validate without sending frames\n"
+          "  -h, --help             Show help\n", out);
+}
+
+/* Validate a completed log before opening the CAN socket.
+ * The input must remain unchanged for the entire replay. */
+static int validate(FILE *file, const char *path,
+                    double speed, uint64_t *count) {
+    struct log_record r;
+    uint64_t prev = 0;
+    *count = 0;
+
+    for (;;) {
+        size_t n = fread(&r, 1, sizeof(r), file);
+
+        if (ferror(file)) {
+            perror(path);
+            return 1;
+        }
+
+        if (n == 0)
+            break;
+
+        ++*count;
+
+        const char *error = NULL;
+
+        if (n != sizeof(r))
+            error = "truncated record";
+        else if (r.dlc > sizeof(r.data))
+            error = "DLC exceeds 8";
+        else if (r.timestamp_ns < prev)
+            error = "timestamp moved backwards";
+        else if (prev && (r.timestamp_ns - prev) / speed >= 0x1p64)
+            error = "scaled delay exceeds uint64_t range";
+
+        if (error) {
+            fprintf(stderr,
+                    "%s: record %" PRIu64 ": %s\n",
+                    path, *count, error);
+            return 1;
+        }
+
+        prev = r.timestamp_ns;
+    }
+
+    if (fseek(file, 0, SEEK_SET) != 0) {
+        perror(path);
+        return 1;
+    }
+
+    return 0;
 }
 
 int main(int argc, char **argv) {
     const char *iface = "vcan0";
     const char *input = "can_log.bin";
     double speed = 1.0;
+    int check = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -40,29 +94,36 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        if (!strcmp(arg, "--check")) {
+            check = 1;
+            continue;
+        }
+
         int is_iface = !strcmp(arg, "-i") ||
                        !strcmp(arg, "--interface");
 
         if (!is_iface && strcmp(arg, "--input") &&
             strcmp(arg, "--speed")) {
-            fprintf(stderr, "replay: unexpected argument '%s'\n", arg);
+            fprintf(stderr,
+                    "replay: unexpected argument '%s'\n", arg);
             usage(stderr);
             return 2;
         }
 
         if (++i == argc || !argv[i][0] ||
             (argv[i][0] == '-' && strcmp(arg, "--speed"))) {
-            fprintf(stderr, "replay: %s requires a value\n", arg);
+            fprintf(stderr,
+                    "replay: %s requires a value\n", arg);
             return 2;
         }
 
         const char *value = argv[i];
 
         if (is_iface) {
-            if (strlen(value) >= IFNAMSIZ) {
+            if (strlen(value) >= IF_NAMESIZE) {
                 fprintf(stderr,
                         "replay: interface name exceeds %d bytes\n",
-                        IFNAMSIZ - 1);
+                        IF_NAMESIZE - 1);
                 return 2;
             }
 
@@ -80,8 +141,7 @@ int main(int argc, char **argv) {
             if (errno || end == value || *end ||
                 !isfinite(speed) || speed <= 0) {
                 fprintf(stderr,
-                        "replay: invalid speed '%s', expected a positive finite number\n",
-                        value);
+                        "replay: invalid speed '%s'\n", value);
                 return 2;
             }
         }
@@ -92,6 +152,19 @@ int main(int argc, char **argv) {
     if (!log_file) {
         perror(input);
         return 1;
+    }
+
+    uint64_t count;
+
+    if (validate(log_file, input, speed, &count)) {
+        fclose(log_file);
+        return 1;
+    }
+
+    if (check) {
+        printf("Validated %" PRIu64 " records\n", count);
+        fclose(log_file);
+        return 0;
     }
 
     unsigned int ifindex = if_nametoindex(iface);
@@ -139,7 +212,6 @@ int main(int argc, char **argv) {
             frame.data[i] = record.data[i];
         }
 
-        // Scale the original inter-frame timestamp delta.
         if (previous_timestamp != 0) {
             uint64_t delay_ns =
                 (record.timestamp_ns - previous_timestamp) / speed;
